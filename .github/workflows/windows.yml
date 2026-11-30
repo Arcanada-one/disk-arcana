@@ -82,4 +82,4 @@ jobs:
         with:
           name: disk-windows-portable-${{ matrix.target }}
           path: dist/disk-arcana-windows-x86_64.zip
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || 14 }}
