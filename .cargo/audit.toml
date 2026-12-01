@@ -76,6 +76,20 @@ ignore = [
     #     This is not a claim that the C bug is absent.
     # Review date: #261 said 2026-11-30, #260 said 2026-12-31; the earlier one is kept.
     "RUSTSEC-2026-0459",
+    # RUSTSEC-2026-0620 — curve25519-dalek 4.1.3 (via ed25519-dalek 2.2.0 in
+    # disk-server), added 2026-12-01. Incorrect scalar multiplication on the
+    # AVX-512 backend only. For 4.0.0-4.1.3 that backend is selected only when
+    # the crate is compiled with a nightly compiler (and the CPU has avx512ifma
+    # and avx512vl). Every shipped build uses the pinned stable toolchain
+    # (rust-toolchain.toml channel=stable, CI 1.97.1, release-deploy stable), so
+    # the serial/AVX2 backends are used and the advisory's own workaround
+    # ("compile on stable") already holds. Only the nightly fuzz jobs build on
+    # nightly, and their outputs are never shipped.
+    #
+    # Why not upgraded here: the patched line is curve25519-dalek >= 5.1.0, which
+    # needs an ed25519-dalek major upgrade (deliberate feature work).
+    # Retire with that upgrade. REVIEW BY 2026-12-31.
+    "RUSTSEC-2026-0620",
 ]
 
 # Deliberately NOT suppressed — each was closed by a real dependency change in

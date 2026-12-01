@@ -81,6 +81,7 @@ ignore = [
     # Added 2026-11-11 (disk-arcana#261). REVIEW BY 2026-11-30.
     # Rationale and retirement condition for 0459 are in `.cargo/audit.toml`.
     { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.30.1 bundled SQLite < 3.54 (local-vector WAL page-size disclosure); fix needs sqlx 0.9 and re-pinning the disk-personal-sqlite ABI crate, deliberate feature work. Databases are workspace-created, not supplied by untrusted parties. Retire with the sqlx 0.9 upgrade." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 backend scalar-mult bug; in 4.x that backend is selected only on nightly builds, and every shipped build uses the pinned stable toolchain (advisory workaround: compile on stable). Fix needs curve25519-dalek >= 5.1 via an ed25519-dalek major upgrade. Review by 2026-12-31." },
 ]
 
 [sources]
