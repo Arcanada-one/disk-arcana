@@ -420,7 +420,7 @@ jobs:
           BUILT_SHA: ${{ needs.build.outputs.build_commit }}
         run: bash scripts/require-fresh-main.sh "$BUILT_SHA"
       - name: Attach exact bundled binary
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           files: ${{ runner.temp }}/disk-deploy-bundle/disk-arcana-server
           fail_on_unmatched_files: true
@@ -474,7 +474,7 @@ jobs:
         run: bash scripts/require-fresh-main.sh "$BUILT_SHA"
 
       - name: Attach Windows zip to GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           files: dist/disk-arcana-windows-x86_64.zip
           fail_on_unmatched_files: true
@@ -540,7 +540,7 @@ jobs:
           BUILT_SHA: ${{ github.sha }}
         run: bash scripts/require-fresh-main.sh "$BUILT_SHA"
       - name: Attach client binary to GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           files: ${{ matrix.asset }}
           fail_on_unmatched_files: true
@@ -636,7 +636,7 @@ jobs:
           BUILT_SHA: ${{ github.sha }}
         run: bash scripts/require-fresh-main.sh "$BUILT_SHA"
       - name: Attach macOS client to GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           files: ${{ matrix.asset }}
           fail_on_unmatched_files: true
