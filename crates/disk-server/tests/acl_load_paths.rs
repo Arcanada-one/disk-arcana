@@ -16,7 +16,7 @@ use tempfile::tempdir;
 const VALID_YAML_V7: &str = r#"
 version: 7
 updated_at: "2026-05-24T12:00:00Z"
-signed_by: pavel.valentov@arcanada.one
+signed_by: pavel.valentov@arcanada.ai
 nodes:
   - cert_fingerprint: sha256:0101010101010101010101010101010101010101010101010101010101010101
     node_id_hint: arcana-ai
@@ -27,7 +27,7 @@ nodes:
 const VALID_YAML_V5: &str = r#"
 version: 5
 updated_at: "2026-05-20T00:00:00Z"
-signed_by: pavel.valentov@arcanada.one
+signed_by: pavel.valentov@arcanada.ai
 nodes:
   - cert_fingerprint: sha256:0101010101010101010101010101010101010101010101010101010101010101
     shares:
@@ -288,7 +288,7 @@ async fn second_successful_load_invalidates_old_role_for_changed_share() {
     let v8 = r#"
 version: 8
 updated_at: "2026-05-25T00:00:00Z"
-signed_by: pavel.valentov@arcanada.one
+signed_by: pavel.valentov@arcanada.ai
 nodes:
   - cert_fingerprint: sha256:0101010101010101010101010101010101010101010101010101010101010101
     shares:

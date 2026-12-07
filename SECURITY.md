@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Send a private email to **security@arcanada.one** with:
+Send a private email to **security@arcanada.ai** with:
 
 - a description of the issue,
 - reproduction steps (proof-of-concept welcome),

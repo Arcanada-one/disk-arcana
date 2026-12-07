@@ -2,7 +2,7 @@
 //!
 //! Every audit event written to SQLite is also enqueued to a bounded
 //! `tokio::sync::mpsc::channel(1024)`. A background task drains the queue
-//! and POSTs each event to `https://ops.arcanada.one/events` (verified live
+//! and POSTs each event to `https://ops.arcanada.ai/events` (verified live
 //! at plan-time: `/health` → HTTP 200).
 //!
 //! ## Fail-soft behaviour
@@ -43,7 +43,7 @@ const MAX_RETRIES: u32 = 3;
 const BASE_BACKOFF_MS: u64 = 200;
 
 /// Default Ops Bot events endpoint.
-const DEFAULT_OPS_BOT_URL: &str = "https://ops.arcanada.one/events";
+const DEFAULT_OPS_BOT_URL: &str = "https://ops.arcanada.ai/events";
 
 // ---------------------------------------------------------------------------
 // Wire DTO

@@ -6,7 +6,7 @@
 //! ## Auth Arcana CA contract
 //!
 //! Endpoint: `AUTH_ARCANA_CA_URL` env var (default
-//! `https://auth.arcanada.one/v1/internal-ca/issue`).
+//! `https://auth.arcanada.ai/v1/internal-ca/issue`).
 //!
 //! The endpoint is defined in `auth-arcana-mandate.md` as the canonical
 //! internal-CA surface. At P4b implementation time the endpoint is **not yet
@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Default CA endpoint URL (override with env var `AUTH_ARCANA_CA_URL`).
-const DEFAULT_CA_URL: &str = "https://auth.arcanada.one/v1/internal-ca/issue";
+const DEFAULT_CA_URL: &str = "https://auth.arcanada.ai/v1/internal-ca/issue";
 
 /// Cert lifetime requested from the CA: 90 days.
 const DEFAULT_TTL_SECONDS: u64 = 7_776_000;
@@ -349,7 +349,7 @@ mod env_canary {
             r#"[
             {"id":"C14-ca-absent","env":{},"expected":{"outcome":"missing-token"}},
             {"id":"C14-ca-url-only","env":{"AUTH_ARCANA_CA_URL":"http://127.0.0.1:9/never-sent"},"expected":{"outcome":"missing-token"}},
-            {"id":"C14-ca-default-url","env":{"AUTH_ARCANA_CA_TOKEN":"synthetic-token"},"expected":{"outcome":"constructed","url":"https://auth.arcanada.one/v1/internal-ca/issue","token":"synthetic-token"}},
+            {"id":"C14-ca-default-url","env":{"AUTH_ARCANA_CA_TOKEN":"synthetic-token"},"expected":{"outcome":"constructed","url":"https://auth.arcanada.ai/v1/internal-ca/issue","token":"synthetic-token"}},
             {"id":"C14-ca-custom-url","env":{"AUTH_ARCANA_CA_TOKEN":"synthetic-token","AUTH_ARCANA_CA_URL":"http://127.0.0.1:9/never-sent"},"expected":{"outcome":"constructed","url":"http://127.0.0.1:9/never-sent","token":"synthetic-token"}},
             {"id":"C14-ca-empty-token","env":{"AUTH_ARCANA_CA_TOKEN":""},"expected":{"outcome":"constructed","token":""}},
             {"id":"C14-ca-empty-url","env":{"AUTH_ARCANA_CA_TOKEN":"synthetic-token","AUTH_ARCANA_CA_URL":""},"expected":{"outcome":"constructed","url":""}}
