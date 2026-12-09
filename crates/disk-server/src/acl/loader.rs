@@ -314,7 +314,7 @@ mod tests {
     const VALID_YAML: &str = r#"
 version: 7
 updated_at: "2026-05-24T12:00:00Z"
-signed_by: pavel.valentov@arcanada.one
+signed_by: pavel.valentov@arcanada.ai
 nodes:
   - cert_fingerprint: sha256:0101010101010101010101010101010101010101010101010101010101010101
     node_id_hint: arcana-ai
@@ -341,7 +341,7 @@ nodes:
         let (_dir, path) = write_tmp(VALID_YAML);
         let out = load_from_yaml(&path, 0, &NoopVerifier).expect("load ok");
         assert_eq!(out.new_version, 7);
-        assert_eq!(out.signed_by, "pavel.valentov@arcanada.one");
+        assert_eq!(out.signed_by, "pavel.valentov@arcanada.ai");
         // Two cert entries × shares each = 3 rules total.
         assert_eq!(out.table.len(), 3);
 

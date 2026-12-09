@@ -344,7 +344,7 @@ mod tests {
 
         let yaml = r#"version: 1
 updated_at: "2026-06-12T00:00:00Z"
-signed_by: disk-acl-signer@arcanada.one
+signed_by: disk-acl-signer@arcanada.ai
 nodes:
   - cert_fingerprint: sha256:0101010101010101010101010101010101010101010101010101010101010101
     node_id_hint: mac-node
