@@ -225,7 +225,7 @@ class ReceiverControls(unittest.TestCase):
         text = (ROOT / ".github/workflows/ci.yml").read_text()
         job = text.split("  personal-provider:\n", 1)[1].split("  lint:\n", 1)[0]
         self.assertIn("name: Personal provider foundation (Rust 1.97.1)", job)
-        self.assertIn("runs-on: [arcana-dbs-ci]", job)
+        self.assertIn("runs-on: [self-hosted, Linux, X64, public-ci-host]", job)
         self.assertIn("timeout-minutes: 55", job)
         self.assertNotIn("continue-on-error", job)
         self.assertNotIn("paths-ignore", text)

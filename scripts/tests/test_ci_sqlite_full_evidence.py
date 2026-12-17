@@ -67,7 +67,7 @@ class AccountingControls(unittest.TestCase):
     def test_workflow_exact_declared_group_and_status_contract(self):
         document = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
         job = document["jobs"]["sqlite-abi-full"]
-        self.assertEqual(job["runs-on"], ["arcana-dbs-ci"])
+        self.assertEqual(job["runs-on"], ["self-hosted", "Linux", "X64", "public-ci-host"])
         self.assertEqual(job["timeout-minutes"], 40)
         step = next(s for s in job["steps"] if s.get("name") == "Verify the declared SQLite ABI FULL group")
         body = step["run"]

@@ -13,6 +13,8 @@ self-hosted-runner:
     - arcana-dbs
     # CI pool on the arcana-dbs host: arcana-dbs, arcana-dbs-2, arcana-dbs-3.
     - arcana-dbs-ci
+    # Unprivileged public CI pool (g15 / public-ci-host).
+    - public-ci-host
     - arcana-prod
     - arcana-prod-ci
     - disk-arcana-stage

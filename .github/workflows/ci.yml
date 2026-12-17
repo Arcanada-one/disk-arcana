@@ -21,19 +21,14 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
-# Route to the `arcana-dbs-ci` pool on the arcana-dbs host: three runners
-# (arcana-dbs, arcana-dbs-2, arcana-dbs-3), so up to three of these jobs run at
-# once instead of queueing behind a single slot. arcana-dbs-2/-3 run as a
-# separate unprivileged user (ci-dbs-ci: no sudo rules, no docker) inside a
-# low-priority, capped systemd slice because that host also serves the production
-# databases and the Vault primary. Keep the tool-path ownership checks (scripts/
-# ci-isolate-rust.py) and keep private runners excluded. Cold isolated toolchain
-# downloads still apply.
+# Route non-Docker CI jobs to the unprivileged `public-ci-host` pool (g15).
+# Keep the tool-path ownership checks (scripts/ci-isolate-rust.py) and keep
+# private runners excluded. Cold isolated toolchain downloads still apply.
 jobs:
   sqlite-abi-full:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: SQLite ABI declared FULL (Rust 1.97.1)
-    runs-on: [arcana-dbs-ci]
+    runs-on: [self-hosted, Linux, X64, public-ci-host]
     # Ten minutes for ordinary setup; the declared inner suite remains 1800s.
     timeout-minutes: 40
     env:
@@ -82,7 +77,7 @@ jobs:
   personal-provider:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Personal provider foundation (Rust 1.97.1)
-    runs-on: [arcana-dbs-ci]
+    runs-on: [self-hosted, Linux, X64, public-ci-host]
     # Existing foundation budget (20m) plus the unchanged full-group limit (30m)
     # and five minutes for setup/reporting. No inner test timeout is weakened.
     timeout-minutes: 55
@@ -166,7 +161,7 @@ jobs:
   lint:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Lint (fmt + clippy + audit + deny)
-    runs-on: [arcana-dbs-ci]
+    runs-on: [self-hosted, Linux, X64, public-ci-host]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Isolate Rust state for this job
@@ -335,7 +330,7 @@ jobs:
   test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Test (linux)
-    runs-on: [arcana-dbs-ci]
+    runs-on: [self-hosted, Linux, X64, public-ci-host]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -409,7 +404,7 @@ jobs:
   fuzz-smoke:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Fuzz smoke (DISK-0012, 80s)
-    runs-on: [arcana-dbs-ci]
+    runs-on: [self-hosted, Linux, X64, public-ci-host]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Isolate Rust state for this job
@@ -477,7 +472,7 @@ jobs:
             build_kind: native
           - target: aarch64-unknown-linux-gnu
             build_kind: aarch64
-    runs-on: [arcana-dbs-ci]
+    runs-on: [self-hosted, Linux, X64, public-ci-host]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
