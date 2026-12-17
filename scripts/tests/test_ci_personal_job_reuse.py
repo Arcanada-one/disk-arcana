@@ -180,8 +180,23 @@ class ReceiverControls(unittest.TestCase):
 
     def test_current_syscall_flags_and_errno_preserved(self):
         seen = []
-        def syscall(number, root, path, how, size):
+        def syscall_eperm(number, root, path, how, size):
             seen.append((number, how._obj.resolve, how._obj.flags))
+            reuse.ctypes.set_errno(1)
+            return -1
+        with patch.object(reuse, "git", return_value=b"a" * 40), \
+             patch.object(reuse.platform, "machine", return_value="x86_64"), \
+             patch.object(reuse.platform, "system", return_value="Linux"), \
+             patch.object(reuse.os, "open", return_value=100), patch.object(reuse.os, "close"), \
+             patch.object(reuse.ctypes, "CDLL") as libc:
+            libc.return_value.syscall.side_effect = syscall_eperm
+            guard = reuse.current_guard(ROOT)
+        self.assertEqual(guard["errno"], 1)
+        self.assertFalse(guard["success"])
+        self.assertEqual(seen[0][:2], (437, 13))
+        self.assertTrue(seen[0][2] & os.O_NOFOLLOW)
+
+        def syscall_enosys(number, root, path, how, size):
             reuse.ctypes.set_errno(38)
             return -1
         with patch.object(reuse, "git", return_value=b"a" * 40), \
@@ -189,12 +204,11 @@ class ReceiverControls(unittest.TestCase):
              patch.object(reuse.platform, "system", return_value="Linux"), \
              patch.object(reuse.os, "open", return_value=100), patch.object(reuse.os, "close"), \
              patch.object(reuse.ctypes, "CDLL") as libc:
-            libc.return_value.syscall.side_effect = syscall
-            guard = reuse.current_guard(ROOT)
-        self.assertEqual(guard["errno"], 38)
-        self.assertFalse(guard["success"])
-        self.assertEqual(seen[0][:2], (437, 13))
-        self.assertTrue(seen[0][2] & os.O_NOFOLLOW)
+            libc.return_value.syscall.side_effect = syscall_enosys
+            fb_guard = reuse.current_guard(ROOT)
+        self.assertEqual(fb_guard["errno"], 38)
+        self.assertTrue(fb_guard["success"])
+        self.assertEqual(fb_guard["fallback"], "openat_nofollow")
 
     def test_full_tree_closure_tracks_transitive_files_and_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

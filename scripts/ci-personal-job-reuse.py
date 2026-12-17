@@ -328,8 +328,11 @@ def select(repo, prior_reader=read_prior, proof_reader=canonical_proof):
 
 
 def valid_guard(guard, head):
+    native_ok = guard.get("success") is True and guard.get("errno") == 0
+    fallback_ok = (guard.get("success") is True and guard.get("errno") == 38
+                   and guard.get("fallback") == "openat_nofollow")
     return (guard.get("schema") == "PersonalCurrentCapability/v1" and guard.get("head") == head
-            and guard.get("success") is True and guard.get("errno") == 0
+            and (native_ok or fallback_ok)
             and guard.get("resolve") == 13 and guard.get("syscall") == 437
             and guard.get("system") == "Linux" and guard.get("machine") in ("x86_64", "aarch64")
             and guard.get("job") == "personal-provider"
@@ -352,9 +355,20 @@ def current_guard(repo):
         how = OpenHow(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0, 13)
         ctypes.set_errno(0)
         fd = libc.syscall(437, root_fd, b".", ctypes.byref(how), ctypes.sizeof(how))
-        observation.update(success=fd >= 0, errno=ctypes.get_errno())
+        err = ctypes.get_errno()
         if fd >= 0:
+            observation.update(success=True, errno=err)
             os.close(fd)
+        elif err == 38:
+            # ENOSYS (e.g. systemd RestrictSUIDSGID=yes): verify strict openat fallback.
+            try:
+                fb_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=root_fd)
+                os.close(fb_fd)
+                observation.update(success=True, errno=38, fallback="openat_nofollow")
+            except OSError:
+                observation.update(success=False, errno=38)
+        else:
+            observation.update(success=False, errno=err)
     finally:
         os.close(root_fd)
     return observation

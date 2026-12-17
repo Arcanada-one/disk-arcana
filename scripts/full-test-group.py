@@ -123,9 +123,23 @@ def personal_preflight():
     with tempfile.TemporaryDirectory(prefix='disk-personal-full-preflight-') as directory:
         how = OpenHow(os.O_RDONLY | os.O_DIRECTORY, 0, 0)
         fd = libc.syscall(437, -100, directory.encode(), ctypes.byref(how), ctypes.sizeof(how))
-        if fd < 0:
-            raise Unmeasured(f'openat2 preflight errno={ctypes.get_errno()}')
-        os.close(fd)
+        if fd >= 0:
+            os.close(fd)
+            return
+        err = ctypes.get_errno()
+        if err == 38:
+            # ENOSYS (e.g. systemd RestrictSUIDSGID=yes / Docker seccomp):
+            # disk-personal falls back to per-component openat(O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC).
+            root_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                fb_fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
+                os.close(fb_fd)
+                return
+            except OSError as exc:
+                raise Unmeasured(f'openat fallback preflight errno={exc.errno}') from exc
+            finally:
+                os.close(root_fd)
+        raise Unmeasured(f'openat2 preflight errno={err}')
 
 
 def storage_preflight():

@@ -1,6 +1,7 @@
 //! Path hygiene for an exclusively owned synthetic root, not a production VFS.
 use super::types::{Binding, Error, Request, Result, MAX_BLOB};
-use rustix::fs::{FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags};
+use crate::confined_open::openat_confined;
+use rustix::fs::{FlockOperation, Mode, OFlags, RenameFlags};
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -36,14 +37,7 @@ fn checked(meta: &Metadata, device: u64, directory: bool) -> Result<()> {
 }
 
 fn open_relative(dir: &File, name: &str, flags: OFlags, mode: Mode) -> Result<File> {
-    let fd = rustix::fs::openat2(
-        dir,
-        name,
-        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        mode,
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-    )
-    .map_err(std::io::Error::from)?;
+    let fd = openat_confined(dir, name, flags, mode).map_err(std::io::Error::from)?;
     Ok(File::from(fd))
 }
 

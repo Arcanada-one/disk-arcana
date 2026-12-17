@@ -1,8 +1,9 @@
 //! Concrete descriptor-relative rollback SQLite VFS. Admission is supplied by
 //! the caller; no pathname constructor or default registration is available.
+use crate::confined_open::openat_confined;
 use crate::parent_journal::DirectoryIdentity;
 use disk_personal_sqlite::{File as SqlFile, Vfs};
-use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, ResolveFlags};
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -68,7 +69,7 @@ impl Root {
         if exclusive {
             flags |= OFlags::EXCL;
         }
-        let fd = rustix::fs::openat2(
+        let fd = openat_confined(
             &self.dir,
             name,
             flags,
@@ -77,7 +78,6 @@ impl Root {
             } else {
                 Mode::empty()
             },
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )?;
         let file = File::from(fd);
         self.checked(&file)?;
@@ -117,13 +117,7 @@ impl DescriptorVfs {
     /// close; another process/connection receives WouldBlock before db access.
     pub fn from_admitted_handle(dir: File, identity: DirectoryIdentity) -> io::Result<Self> {
         check_directory(&dir, identity)?;
-        let fd = rustix::fs::openat2(
-            &dir,
-            "writer.lock",
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-        )?;
+        let fd = openat_confined(&dir, "writer.lock", OFlags::RDWR, Mode::empty())?;
         let lock = File::from(fd);
         let m = lock.metadata()?;
         if !m.is_file()

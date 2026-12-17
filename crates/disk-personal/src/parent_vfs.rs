@@ -1,9 +1,10 @@
 //! Synchronous descriptor-relative file layer for a future SQLite VFS adapter.
 //! No SQLite ABI registration, WAL/shared-memory support, mount admission, or
 //! runtime composition is provided. Only an already admitted directory is used.
+use crate::confined_open::openat_confined;
 use crate::parent_journal::{DirectoryIdentity, JournalError};
 use crate::parent_native::ObjectKey;
-use rustix::fs::{FlockOperation, Mode, OFlags, ResolveFlags};
+use rustix::fs::{FlockOperation, Mode, OFlags};
 use std::cell::Cell;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -73,13 +74,7 @@ impl Directory {
         } else {
             Mode::empty()
         };
-        let f = File::from(rustix::fs::openat2(
-            &self.file,
-            name,
-            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            mode,
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-        )?);
+        let f = File::from(openat_confined(&self.file, name, flags, mode)?);
         self.check(&f)?;
         Ok(f)
     }

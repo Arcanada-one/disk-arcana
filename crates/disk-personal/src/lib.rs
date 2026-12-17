@@ -1,6 +1,9 @@
 //! Local synthetic persistence mechanics. No personal service or authorization API.
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod confined_open;
+
 #[cfg(all(target_os = "linux", feature = "synthetic-fixtures"))]
 mod provider;
 

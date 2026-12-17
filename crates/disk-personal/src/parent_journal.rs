@@ -1,8 +1,9 @@
 //! Descriptor-relative durable native owner-outcome journal primitive (Linux).
 //! No pathname mount discovery, root creation, private-data admission or SQLite
 //! VFS is provided. The caller must already hold admitted startup/effect leases.
+use crate::confined_open::openat_confined;
 use crate::parent_native::{Id, OriginalEffect, Outcome};
-use rustix::fs::{FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags};
+use rustix::fs::{FlockOperation, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -19,7 +20,8 @@ pub enum JournalError {
     Conflict,
     Capacity,
     Pending,
-    /// Includes ENOSYS unchanged: absence of openat2 never enables openat fallback.
+    /// Underlying OS I/O error (`openat2` falls back on `ENOSYS` only to strict
+    /// per-component `openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` traversal).
     Io(std::io::Error),
 }
 impl From<std::io::Error> for JournalError {
@@ -111,16 +113,15 @@ impl Journal {
     }
     fn open(&self, name: &str, flags: OFlags) -> Result<File> {
         same_dir(&self.dir, self.identity)?;
-        let fd = rustix::fs::openat2(
+        let fd = openat_confined(
             &self.dir,
             name,
-            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            flags,
             if flags.contains(OFlags::CREATE) {
                 Mode::from_raw_mode(0o600)
             } else {
                 Mode::empty()
             },
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )?;
         let file = File::from(fd);
         checked_file(&file, self.identity)?;
@@ -163,12 +164,11 @@ impl Journal {
     fn scan(&self) -> Result<Vec<ScannedRecord>> {
         same_dir(&self.dir, self.identity)?;
         // New directory description: never share/reuse a cursor across calls.
-        let dir = rustix::fs::openat2(
+        let dir = openat_confined(
             &self.dir,
             ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::DIRECTORY,
             Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )?;
         let entries = rustix::fs::Dir::read_from(&dir)?;
         let mut records = Vec::new();
