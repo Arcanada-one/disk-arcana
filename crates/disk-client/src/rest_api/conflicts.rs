@@ -22,7 +22,7 @@
 //! | Action       | File operation                                                   |
 //! |--------------|------------------------------------------------------------------|
 //! | `keep-local` | No file change; just mark resolved (local already wins).        |
-//! | `keep-remote`| Read fork file (remote bytes) → overwrite live path atomically. |
+//! | `keep-remote`| Fork the current local bytes, then overwrite live with remote. |
 //! | `fork-local` | Fork the current local bytes, then apply remote (keep-remote).  |
 //! | `fork-remote`| Fork file already on disk from APPLY phase; mark resolved.      |
 //! | `merge`      | Re-run `apply_conflict` on local vs. remote bytes; base=None.   |
@@ -331,6 +331,15 @@ fn perform_file_op(
                 )));
             }
             let remote_bytes = std::fs::read(&fork_abs)?;
+            // Save this computer's version before it is replaced. If it cannot
+            // be read or saved, stop here and leave the live file as it is.
+            match std::fs::read(&live_path) {
+                Ok(local_bytes) => {
+                    write_fork(vault_root, Path::new(live_rel), &local_bytes, "local-fork")?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             atomic_write(&live_path, &remote_bytes)?;
         }
 
@@ -865,5 +874,165 @@ mod tests {
     fn validate_path_accepts_valid() {
         assert!(validate_conflict_path("notes/todo.md").is_ok());
         assert!(validate_conflict_path("file.txt").is_ok());
+    }
+
+    /// One vault with a recorded conflict: `local` is the live file (absent when
+    /// `None`), `remote` is the copy written by the sync loop.
+    async fn resolve_fixture(
+        live: &str,
+        local: Option<&[u8]>,
+        remote: &[u8],
+    ) -> (DaemonState, tempfile::TempDir, tempfile::TempDir) {
+        let vault = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = MetaDb::open(&db_dir.path().join("meta.db")).await.unwrap();
+        let mut rec = sample_conflict_record(live);
+        rec.fork_path = Some("remote-copy".into());
+        db.create_conflict(&rec).await.unwrap();
+        if let Some(bytes) = local {
+            std::fs::write(vault.path().join(live), bytes).unwrap();
+        }
+        std::fs::write(vault.path().join("remote-copy"), remote).unwrap();
+        let (state, _, _) = DaemonState::new("test-node", "v0");
+        let state = state
+            .with_meta_db(db)
+            .with_vault_root(vault.path().to_path_buf());
+        (state, vault, db_dir)
+    }
+
+    async fn post_action(state: &DaemonState, live: &str, action: &str) -> StatusCode {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/conflicts/{live}"))
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"action":"{action}"}}"#)))
+            .unwrap();
+        super::super::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn unresolved(state: &DaemonState) -> usize {
+        let db = state.meta_db().unwrap();
+        db.list_unresolved_conflicts().await.unwrap().len()
+    }
+
+    /// Contents of the copies made of `stem`, sorted.
+    fn copies_of(vault: &Path, stem: &str) -> Vec<Vec<u8>> {
+        let prefix = format!("{stem}.sync-conflict-");
+        let mut found: Vec<Vec<u8>> = std::fs::read_dir(vault)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| std::fs::read(entry.path()).unwrap())
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[tokio::test]
+    async fn keep_remote_keeps_a_copy_of_the_local_bytes() {
+        // Binary on purpose: NUL and invalid UTF-8.
+        let local: &[u8] = b"local\0\xff\xfe";
+        let (state, vault, _db) = resolve_fixture("todo.bin", Some(local), b"remote").await;
+
+        assert_eq!(
+            post_action(&state, "todo.bin", "keep-remote").await,
+            StatusCode::OK
+        );
+
+        let read = |name: &str| std::fs::read(vault.path().join(name)).unwrap();
+        assert_eq!(read("todo.bin"), b"remote");
+        assert_eq!(read("remote-copy"), b"remote");
+        assert_eq!(copies_of(vault.path(), "todo"), vec![local.to_vec()]);
+        assert_eq!(unresolved(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn keep_remote_keeps_a_copy_of_an_empty_local_file() {
+        let (state, vault, _db) = resolve_fixture("todo.md", Some(b""), b"remote").await;
+
+        assert_eq!(
+            post_action(&state, "todo.md", "keep-remote").await,
+            StatusCode::OK
+        );
+
+        assert_eq!(copies_of(vault.path(), "todo"), vec![Vec::<u8>::new()]);
+    }
+
+    #[tokio::test]
+    async fn keep_remote_twice_does_not_overwrite_the_first_copy() {
+        let (state, vault, _db) = resolve_fixture("todo.md", Some(b"local"), b"remote").await;
+        let db = state.meta_db().unwrap();
+        let mut second = sample_conflict_record("todo.md");
+        second.fork_path = Some("remote-copy".into());
+        db.create_conflict(&second).await.unwrap();
+
+        // Two open rows for one path: only the share-qualified route accepts it.
+        for _ in 0..2 {
+            assert_eq!(
+                post_action(&state, "default/todo.md", "keep-remote").await,
+                StatusCode::OK
+            );
+        }
+
+        assert_eq!(
+            copies_of(vault.path(), "todo"),
+            vec![b"local".to_vec(), b"remote".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_remote_restores_a_missing_local_file() {
+        let (state, vault, _db) = resolve_fixture("todo.md", None, b"remote").await;
+
+        assert_eq!(
+            post_action(&state, "todo.md", "keep-remote").await,
+            StatusCode::OK
+        );
+
+        assert_eq!(
+            std::fs::read(vault.path().join("todo.md")).unwrap(),
+            b"remote"
+        );
+        assert!(copies_of(vault.path(), "todo").is_empty());
+    }
+
+    /// The live name fits the 255-byte limit, the longer name of its copy does
+    /// not, so only the copy fails to be written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keep_remote_leaves_the_local_file_when_the_copy_cannot_be_written() {
+        let live = "a".repeat(230);
+        let (state, vault, _db) = resolve_fixture(&live, Some(b"local"), b"remote").await;
+
+        let status = post_action(&state, &live, "keep-remote").await;
+
+        assert_eq!(std::fs::read(vault.path().join(&live)).unwrap(), b"local");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(unresolved(&state).await, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keep_remote_leaves_a_local_file_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (state, vault, _db) = resolve_fixture("todo.md", Some(b"local"), b"remote").await;
+        let live = vault.path().join("todo.md");
+        let mode = |bits| std::fs::Permissions::from_mode(bits);
+        std::fs::set_permissions(&live, mode(0o000)).unwrap();
+        // A privileged user reads it anyway; nothing to test then.
+        if std::fs::read(&live).is_ok() {
+            return;
+        }
+
+        let status = post_action(&state, "todo.md", "keep-remote").await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        std::fs::set_permissions(&live, mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&live).unwrap(), b"local");
+        assert_eq!(unresolved(&state).await, 1);
     }
 }
