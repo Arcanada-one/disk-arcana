@@ -123,6 +123,12 @@ surface is empty (no daemon, no network, no user data) but the proto/SQLite
 schema is locked in here — contributing rules in
 [`CONTRIBUTING.md`](CONTRIBUTING.md) preserve forward compatibility.
 
+## About
+
+Disk Arcana is a project of the Laboratory of Autonomous Systems and Technologies (LAST), Arcanada: <https://arcanada.ai/en/>. Contact: mail@arcanada.ai.
+
+Project page: <https://arcanada.ai/en/ecosystem/disk-arcana>.
+
 ## License
 
 [MIT](LICENSE).
