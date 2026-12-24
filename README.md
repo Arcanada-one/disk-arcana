@@ -5,10 +5,10 @@
 > Dropbox, iCloud) corrupt code subprojects, embedding stores, and AI agent
 > state.
 
-**Status:** Phase 1 scaffold (`v0.0.1-phase1`). No functional sync yet — the
-crate skeleton, wire format, SQLite schema, and CI gate land here so subsequent
-phases (DISK-0003 sync engine, DISK-0004 transport, ...) build on a stable
-foundation.
+> **Warning: possible data loss.** Disk Arcana v0.1.0, v0.1.1, v0.1.2 and the current main branch can overwrite or delete your files, on your devices and on the server, without keeping a conflict copy. Stop the sync on every device and on the server now. Keep a separate copy of each synced folder outside Disk Arcana. Before any update, copy the folder on every device again.
+
+**Status:** releases v0.1.0 to v0.1.2 are published and sync runs. Because of the
+warning above, do not use it on files you cannot lose.
 
 ## Architecture
 
