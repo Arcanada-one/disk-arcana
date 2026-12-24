@@ -317,9 +317,7 @@ fn perform_file_op(
             // the operator can inspect it.
             let fork = fork_rel.ok_or_else(|| {
                 FileOpError::ForkArtifactMissing(
-                    "keep-remote requires a fork artifact but fork_path is not recorded; \
-                     use fork-local to create a local copy first"
-                        .into(),
+                    "keep-remote requires a fork artifact but fork_path is not recorded".into(),
                 )
             })?;
             let fork_abs = vault_root.join(fork);
@@ -352,19 +350,23 @@ fn perform_file_op(
                     live_path.display()
                 )));
             }
+            // Check the other side's copy first: without it "keep both" cannot
+            // be done, and reporting success would be false.
+            let fork_abs = fork_rel
+                .map(|fork| vault_root.join(fork))
+                .filter(|fork_abs| fork_abs.exists())
+                .ok_or_else(|| {
+                    FileOpError::ForkArtifactMissing(
+                        "fork-local: the other side's copy is missing; nothing was changed".into(),
+                    )
+                })?;
+            let remote_bytes = std::fs::read(&fork_abs)?;
             let local_bytes = std::fs::read(&live_path)?;
             // node_id is embedded in the fork name; use a placeholder that
             // is recognisable as "operator-initiated" when no node_id is
             // available from the REST context.
             write_fork(vault_root, Path::new(live_rel), &local_bytes, "local-fork")?;
-            // Now apply the remote bytes if available.
-            if let Some(fork) = fork_rel {
-                let fork_abs = vault_root.join(fork);
-                if fork_abs.exists() {
-                    let remote_bytes = std::fs::read(&fork_abs)?;
-                    atomic_write(&live_path, &remote_bytes)?;
-                }
-            }
+            atomic_write(&live_path, &remote_bytes)?;
         }
 
         "fork-remote" => {
@@ -1033,6 +1035,22 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         std::fs::set_permissions(&live, mode(0o600)).unwrap();
         assert_eq!(std::fs::read(&live).unwrap(), b"local");
+        assert_eq!(unresolved(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn fork_local_refuses_when_the_remote_copy_is_missing() {
+        let (state, vault, _db) = resolve_fixture("todo.md", Some(b"local"), b"remote").await;
+        std::fs::remove_file(vault.path().join("remote-copy")).unwrap();
+
+        let status = post_action(&state, "todo.md", "fork-local").await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            std::fs::read(vault.path().join("todo.md")).unwrap(),
+            b"local"
+        );
+        assert!(copies_of(vault.path(), "todo").is_empty());
         assert_eq!(unresolved(&state).await, 1);
     }
 }
