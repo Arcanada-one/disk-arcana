@@ -157,6 +157,6 @@ Provision server ACL for this node's cert fingerprint + `vm-test` share (DISK-RB
 
 ## Related
 
-- [DISK-RB-001 Enroll](DISK-RB-001-enroll.md) — token + ACL (Linux/macOS paths; adapt to ProgramData)
+- DISK-RB-001 Enroll (runbook not in this repository) — token + ACL (Linux/macOS paths; adapt to ProgramData)
 - `scripts/install-windows.ps1`, `scripts/uninstall-windows.ps1`
 - `datarim/plans/DISK-0013-plan.md` — phase map + CI vs VM gap
