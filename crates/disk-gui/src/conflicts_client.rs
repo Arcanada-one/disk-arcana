@@ -39,11 +39,25 @@ pub async fn resolve_conflict(
     path: &str,
     action: &str,
 ) -> Result<()> {
+    resolve_conflict_copy(host, port, vault_id, path, None, action).await
+}
+
+/// Resolve one specific saved copy (`fork_path`) via the share-qualified
+/// conflict endpoint, leaving any other saved copies for the same path open.
+pub async fn resolve_conflict_copy(
+    host: &str,
+    port: u16,
+    vault_id: &str,
+    path: &str,
+    fork_path: Option<&str>,
+    action: &str,
+) -> Result<()> {
     let encoded_vault = percent_encode_path(vault_id);
     let encoded = percent_encode_path(path);
     let url = format!("http://{host}:{port}/conflicts/{encoded_vault}/{encoded}");
     let body = ResolveRequest {
         action: action.to_string(),
+        fork_path: fork_path.map(str::to_string),
     };
 
     let client = reqwest::Client::new();
@@ -160,5 +174,31 @@ mod tests {
     #[test]
     fn percent_encode_path_no_slash_unchanged() {
         assert_eq!(percent_encode_path("file.txt"), "file.txt");
+    }
+
+    #[test]
+    fn parse_two_distinct_copies_for_same_path_keeps_both() {
+        let json = r#"[
+            {
+                "id": 1,
+                "vault_id": "wiki",
+                "path": "notes/todo.md",
+                "conflict_type": "Concurrent",
+                "fork_path": "notes/todo.fork1",
+                "created_at": 100
+            },
+            {
+                "id": 2,
+                "vault_id": "wiki",
+                "path": "notes/todo.md",
+                "conflict_type": "Concurrent",
+                "fork_path": "notes/todo.fork2",
+                "created_at": 200
+            }
+        ]"#;
+        let items = parse_conflicts_json(json).expect("should parse");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].fork_path.as_deref(), Some("notes/todo.fork1"));
+        assert_eq!(items[1].fork_path.as_deref(), Some("notes/todo.fork2"));
     }
 }

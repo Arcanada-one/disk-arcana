@@ -25,7 +25,7 @@ const CONFLICT_ACTIONS: &[(&str, &str)] = &[
     ("Keep Both (fork)", "fork-local"),
 ];
 
-type ConflictResolveKey = (String, String);
+type ConflictResolveKey = (String, String, Option<String>);
 type ConflictResolveRx = tokio::sync::oneshot::Receiver<(ConflictResolveKey, Result<()>)>;
 
 /// Internal state of the settings panel during editing.
@@ -153,12 +153,13 @@ impl DiskGuiApp {
         }
     }
 
-    /// Kick off an async resolve call for `path` with `action`.
+    /// Kick off an async resolve call for one conflict copy (`vault_id`, `path`, `fork_path`) with `action`.
     fn start_resolve_conflict(
         &mut self,
         ctx: &egui::Context,
         vault_id: String,
         path: String,
+        fork_path: Option<String>,
         action: &'static str,
     ) {
         if self.resolve_rx.is_some() {
@@ -171,10 +172,19 @@ impl DiskGuiApp {
         let ctx2 = ctx.clone();
         let vault2 = vault_id.clone();
         let path2 = path.clone();
+        let fork2 = fork_path.clone();
 
         self.rt.spawn(async move {
-            let result = disk_gui::resolve_conflict(&host, port, &vault2, &path2, action).await;
-            let _ = tx.send(((vault2, path2), result));
+            let result = disk_gui::resolve_conflict_copy(
+                &host,
+                port,
+                &vault2,
+                &path2,
+                fork2.as_deref(),
+                action,
+            )
+            .await;
+            let _ = tx.send(((vault2, path2, fork2), result));
             ctx2.request_repaint();
         });
 
@@ -183,15 +193,16 @@ impl DiskGuiApp {
 
     /// Drain the pending resolve call, if a result has arrived.
     ///
-    /// On success, the resolved path is removed from the locally cached
-    /// conflict list immediately (so the UI updates without waiting for the
-    /// next fetch); a full refresh is also kicked off to reconcile state.
+    /// On success, only the resolved copy is removed from the locally cached
+    /// conflict list immediately (leaving any other saved copies for the same
+    /// path visible); a full refresh is also kicked off to reconcile state.
     fn drain_resolve(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &mut self.resolve_rx {
             match rx.try_recv() {
-                Ok(((vault_id, path), Ok(()))) => {
-                    self.conflicts
-                        .retain(|c| c.vault_id != vault_id || c.path != path);
+                Ok(((vault_id, path, fork_path), Ok(()))) => {
+                    self.conflicts.retain(|c| {
+                        c.vault_id != vault_id || c.path != path || c.fork_path != fork_path
+                    });
                     self.conflicts_error = None;
                     self.resolve_rx = None;
                     self.refresh_conflicts(ctx);
@@ -410,12 +421,12 @@ impl DiskGuiApp {
         self.settings_edit = None;
     }
 
-    /// Conflicts modal — returns `(vault_id, path, action)` when user picks a resolution.
+    /// Conflicts modal — returns `(vault_id, path, fork_path, action)` when user picks a resolution.
     fn render_conflicts_modal(
         &mut self,
         ctx: &egui::Context,
-    ) -> Option<(String, String, &'static str)> {
-        let mut do_resolve: Option<(String, String, &'static str)> = None;
+    ) -> Option<(String, String, Option<String>, &'static str)> {
+        let mut do_resolve: Option<(String, String, Option<String>, &'static str)> = None;
         if !self.conflicts_open {
             return do_resolve;
         }
@@ -455,6 +466,7 @@ impl DiskGuiApp {
                                             do_resolve = Some((
                                                 item.vault_id.clone(),
                                                 item.path.clone(),
+                                                item.fork_path.clone(),
                                                 *action,
                                             ));
                                         }
@@ -571,8 +583,8 @@ impl eframe::App for DiskGuiApp {
             self.apply_settings_cancel();
         }
 
-        if let Some((vault_id, path, action)) = self.render_conflicts_modal(&ctx) {
-            self.start_resolve_conflict(&ctx, vault_id, path, action);
+        if let Some((vault_id, path, fork_path, action)) = self.render_conflicts_modal(&ctx) {
+            self.start_resolve_conflict(&ctx, vault_id, path, fork_path, action);
         }
 
         egui::CentralPanel::default().show_inside(ui, |ui| {

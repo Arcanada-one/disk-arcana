@@ -33,7 +33,7 @@
 use std::path::Path;
 
 use axum::{
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     http::StatusCode,
     response::{IntoResponse, Json},
 };
@@ -53,12 +53,25 @@ pub struct ConflictListItem {
     pub created_at: i64,
 }
 
-/// Request body for `POST /conflicts/{path}`.
+/// Request body for `POST /conflicts/{path}` and `POST /conflicts/{vault_id}/{path}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolveRequest {
     /// Resolution action.  Accepted values: `fork-local`, `fork-remote`,
     /// `merge`, `keep-local`, `keep-remote`.
     pub action: String,
+    /// Optional saved-copy path (`fork_path`) to target when multiple distinct
+    /// saved copies are open for the same share and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_path: Option<String>,
+}
+
+/// Optional query parameters for `GET /conflicts/.../diff`.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct DiffQuery {
+    /// Optional saved-copy path (`fork_path`) to diff when multiple distinct
+    /// saved copies are open for the same share and path.
+    #[serde(default)]
+    pub fork_path: Option<String>,
 }
 
 /// `GET /conflicts` — list all unresolved conflicts.
@@ -124,13 +137,22 @@ async fn resolve_conflict(
     raw_path: String,
     body: ResolveRequest,
 ) -> axum::response::Response {
-    // Security: validate the path before touching the database.
+    // Security: validate the path (and optional target fork_path) before touching the database.
     if let Err(e) = validate_conflict_path(&raw_path) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": e})),
         )
             .into_response();
+    }
+    if let Some(ref target_fork) = body.fork_path {
+        if let Err(e) = validate_conflict_path(target_fork) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": format!("invalid fork_path: {e}")})),
+            )
+                .into_response();
+        }
     }
 
     // Validate the action string.
@@ -184,12 +206,18 @@ async fn resolve_conflict(
         )
             .into_response();
     }
-    let row = match select_conflict_row(&matching) {
+    let row = match select_conflict_row_for_copy(&matching, body.fork_path.as_deref()) {
         Some(r) => r.clone(),
         None => {
+            let msg = match &body.fork_path {
+                Some(fp) => {
+                    format!("no unresolved conflict at path '{raw_path}' with fork_path '{fp}'")
+                }
+                None => format!("no unresolved conflict at path '{raw_path}'"),
+            };
             return (
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": format!("no unresolved conflict at path '{raw_path}'")})),
+                Json(serde_json::json!({"error": msg})),
             )
                 .into_response();
         }
@@ -232,21 +260,68 @@ async fn resolve_conflict(
             .into_response();
     }
 
-    match db
-        .resolve_conflicts_for_path(&row.vault_id, &raw_path, &body.action)
+    if let Err(e) = db
+        .resolve_conflicts_for_copy(
+            &row.vault_id,
+            &raw_path,
+            row.fork_path.as_deref(),
+            &body.action,
+        )
         .await
     {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"resolved": true, "vault_id": row.vault_id, "path": raw_path, "action": body.action})),
-        )
-            .into_response(),
-        Err(e) => (
+        return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("{e}")})),
         )
-            .into_response(),
+            .into_response();
     }
+
+    // Report every other saved copy for this (vault_id, path) that stays open
+    // and untouched on disk so no copy is silently closed or forgotten.
+    let remaining_rows: Vec<_> = match db.list_unresolved_conflicts().await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|c| c.vault_id == row.vault_id && c.path == raw_path)
+            .collect(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": format!("{e}")})),
+            )
+                .into_response();
+        }
+    };
+    let remaining_conflicts: Vec<serde_json::Value> = remaining_rows
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id.unwrap_or(0),
+                "fork_path": c.fork_path,
+            })
+        })
+        .collect();
+    let other_open_copies = collect_distinct_fork_paths(&remaining_rows, None);
+    let other_copies_outcome = describe_other_copies_outcome(
+        &body.action,
+        row.fork_path.as_deref(),
+        &other_open_copies,
+        remaining_rows.len(),
+    );
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "resolved": true,
+            "vault_id": row.vault_id,
+            "path": raw_path,
+            "fork_path": row.fork_path,
+            "action": body.action,
+            "remaining_conflicts": remaining_conflicts,
+            "other_open_copies": other_open_copies,
+            "other_copies_outcome": other_copies_outcome,
+        })),
+    )
+        .into_response()
 }
 
 /// Error returned by [`perform_file_op`].
@@ -468,22 +543,25 @@ fn validate_conflict_path(path: &str) -> Result<(), &'static str> {
 pub async fn get_conflict_diff(
     State(state): State<DaemonState>,
     AxumPath(raw_path): AxumPath<String>,
+    Query(query): Query<DiffQuery>,
 ) -> impl IntoResponse {
-    conflict_diff(state, None, raw_path).await
+    conflict_diff(state, None, raw_path, query.fork_path).await
 }
 
 /// Share-qualified diff used by the Obsidian plugin.
 pub async fn get_qualified_conflict_diff(
     State(state): State<DaemonState>,
     AxumPath((vault_id, raw_path)): AxumPath<(String, String)>,
+    Query(query): Query<DiffQuery>,
 ) -> impl IntoResponse {
-    conflict_diff(state, Some(vault_id), raw_path).await
+    conflict_diff(state, Some(vault_id), raw_path, query.fork_path).await
 }
 
 async fn conflict_diff(
     state: DaemonState,
     vault_id: Option<String>,
     raw_path: String,
+    target_fork_path: Option<String>,
 ) -> axum::response::Response {
     if let Err(e) = validate_conflict_path(&raw_path) {
         return (
@@ -491,6 +569,15 @@ async fn conflict_diff(
             Json(serde_json::json!({"error": e})),
         )
             .into_response();
+    }
+    if let Some(ref target_fork) = target_fork_path {
+        if let Err(e) = validate_conflict_path(target_fork) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": format!("invalid fork_path: {e}")})),
+            )
+                .into_response();
+        }
     }
 
     let db = match state.meta_db() {
@@ -532,18 +619,21 @@ async fn conflict_diff(
         )
             .into_response();
     }
-    let row = match select_conflict_row(&matching) {
+    let row = match select_conflict_row_for_copy(&matching, target_fork_path.as_deref()) {
         Some(r) => r,
         None => {
+            let msg = match &target_fork_path {
+                Some(fp) => format!("no unresolved conflict at '{raw_path}' with fork_path '{fp}'"),
+                None => format!("no unresolved conflict at '{raw_path}'"),
+            };
             return (
                 StatusCode::NOT_FOUND,
-                Json(
-                    serde_json::json!({"error": format!("no unresolved conflict at '{raw_path}'")}),
-                ),
+                Json(serde_json::json!({"error": msg})),
             )
                 .into_response();
         }
     };
+    let other_open_copies = collect_distinct_fork_paths(&matching, row.fork_path.as_deref());
 
     let (local_content, fork_content) = if let Some(root) = state.vault_root_for(&row.vault_id) {
         let live_path = root.join(&raw_path);
@@ -569,6 +659,7 @@ async fn conflict_diff(
         "vault_id": row.vault_id,
         "path": raw_path,
         "fork_path": row.fork_path,
+        "other_open_copies": other_open_copies,
         "local_content": local_content.as_deref().unwrap_or(""),
         "local_error": local_content.as_ref().err(),
         "fork_content": fork_content.as_deref().unwrap_or(""),
@@ -595,6 +686,70 @@ fn select_conflict_row(
 ) -> Option<&disk_core::types::ConflictRecord> {
     rows.iter()
         .max_by_key(|c| (c.fork_path.is_some(), c.created_at, c.id.unwrap_or(0)))
+}
+
+/// Select either the open row matching `target_fork_path` or the default
+/// representative row when `target_fork_path` is `None`.
+fn select_conflict_row_for_copy<'a>(
+    rows: &'a [disk_core::types::ConflictRecord],
+    target_fork_path: Option<&str>,
+) -> Option<&'a disk_core::types::ConflictRecord> {
+    match target_fork_path {
+        Some(target) => rows
+            .iter()
+            .filter(|c| c.fork_path.as_deref() == Some(target))
+            .max_by_key(|c| (c.created_at, c.id.unwrap_or(0))),
+        None => select_conflict_row(rows),
+    }
+}
+
+/// Collect distinct non-empty `fork_path` names from `rows`, preserving order
+/// and optionally excluding `exclude`.
+fn collect_distinct_fork_paths(
+    rows: &[disk_core::types::ConflictRecord],
+    exclude: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in rows {
+        if let Some(fp) = c.fork_path.as_deref() {
+            if exclude == Some(fp) {
+                continue;
+            }
+            if !out.iter().any(|existing: &String| existing == fp) {
+                out.push(fp.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Describe what happened to other open saved copies for this path after
+/// applying `action` to `acted_fork`.
+fn describe_other_copies_outcome(
+    action: &str,
+    acted_fork: Option<&str>,
+    other_open_copies: &[String],
+    remaining_row_count: usize,
+) -> Option<String> {
+    if remaining_row_count == 0 {
+        return None;
+    }
+    let others_desc = if other_open_copies.is_empty() {
+        format!("{remaining_row_count} other unnamed conflict row(s) remain open")
+    } else {
+        format!(
+            "other saved copies were not deleted and remain open: {}",
+            other_open_copies.join(", ")
+        )
+    };
+    let prefix = match action {
+        "keep-remote" | "fork-local" => match acted_fork {
+            Some(fp) => format!("local file was saved as a separate copy and replaced from {fp}; "),
+            None => "local file was saved as a separate copy; ".to_string(),
+        },
+        _ => String::new(),
+    };
+    Some(format!("{prefix}{others_desc}"))
 }
 
 /// Accepted resolution actions.
@@ -1091,20 +1246,21 @@ mod tests {
     async fn unqualified_resolve_succeeds_for_duplicate_open_rows_in_same_share() {
         let (state, _dir) = test_state_with_db().await;
         let db = state.meta_db().unwrap();
+        // Two raw duplicate rows naming the SAME saved copy in one share.
         insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1")).await;
-        insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork2")).await;
+        insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1")).await;
         assert_eq!(unresolved(&state).await, 2);
 
         let status = post_action(&state, "notes%2Ftodo.md", "keep-local").await;
         assert_eq!(
             status,
             StatusCode::OK,
-            "two open rows in the same share must resolve without 409"
+            "duplicate open rows for the same copy in one share must resolve without 409"
         );
         assert_eq!(
             unresolved(&state).await,
             0,
-            "one resolve must close every open row for that share and path"
+            "resolving one copy must close duplicate open rows for that same copy"
         );
     }
 
@@ -1124,11 +1280,14 @@ mod tests {
             .uri("/conflicts/notes%2Ftodo.md/diff")
             .body(Body::empty())
             .unwrap();
-        let resp = super::super::router(state).oneshot(req).await.unwrap();
+        let resp = super::super::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
         assert_eq!(
             resp.status(),
             StatusCode::OK,
-            "diff for duplicate open rows in one share must return 200, not 409"
+            "diff for multiple open rows in one share must return 200, not 409"
         );
         let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1136,10 +1295,33 @@ mod tests {
         assert_eq!(json["local_content"], "local text");
         assert_eq!(json["fork_path"], "notes/todo.fork2");
         assert_eq!(json["fork_content"], "remote 2");
+        assert_eq!(
+            json["other_open_copies"],
+            serde_json::json!(["notes/todo.fork1"])
+        );
+
+        // Targeting the earlier saved copy explicitly via ?fork_path=...
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/conflicts/notes%2Ftodo.md/diff?fork_path=notes%2Ftodo.fork1")
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = super::super::router(state).oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let body2 = axum::body::to_bytes(resp2.into_body(), 65536)
+            .await
+            .unwrap();
+        let json2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(json2["fork_path"], "notes/todo.fork1");
+        assert_eq!(json2["fork_content"], "remote 1");
+        assert_eq!(
+            json2["other_open_copies"],
+            serde_json::json!(["notes/todo.fork2"])
+        );
     }
 
     #[tokio::test]
-    async fn qualified_resolve_closes_all_open_rows_for_share_without_touching_other_shares() {
+    async fn qualified_resolve_closes_only_acted_copy_without_touching_other_copies_or_shares() {
         let db_dir = tempfile::tempdir().unwrap();
         let default_root = tempfile::tempdir().unwrap();
         let team_root = tempfile::tempdir().unwrap();
@@ -1156,16 +1338,34 @@ mod tests {
         insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork2")).await;
         insert_raw_open_conflict(db, "team", "notes/todo.md", Some("notes/todo.team")).await;
 
-        let status = post_action(&state, "default/notes%2Ftodo.md", "keep-local").await;
-        assert_eq!(status, StatusCode::OK);
+        // Target fork1 explicitly on share 'default'.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/conflicts/default/notes%2Ftodo.md")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"action":"keep-local","fork_path":"notes/todo.fork1"}"#,
+            ))
+            .unwrap();
+        let resp = super::super::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["fork_path"], "notes/todo.fork1");
+        assert_eq!(
+            json["other_open_copies"],
+            serde_json::json!(["notes/todo.fork2"])
+        );
 
         let remaining = db.list_unresolved_conflicts().await.unwrap();
-        assert_eq!(
-            remaining.len(),
-            1,
-            "all open rows for 'default' must close while 'team' remains open"
-        );
-        assert_eq!(remaining[0].vault_id, "team");
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].vault_id, "default");
+        assert_eq!(remaining[0].fork_path.as_deref(), Some("notes/todo.fork2"));
+        assert_eq!(remaining[1].vault_id, "team");
+        assert_eq!(remaining[1].fork_path.as_deref(), Some("notes/todo.team"));
     }
 
     #[tokio::test]
@@ -1212,5 +1412,149 @@ mod tests {
         let status = post_action(&state, "notes%2Ftodo.md", "keep-local").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(unresolved(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn two_distinct_copies_stay_named_and_resolving_one_leaves_other_open() {
+        let (state, dir) = test_state_with_db().await;
+        let db = state.meta_db().unwrap();
+        std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+        std::fs::write(dir.path().join("notes/todo.md"), b"local text").unwrap();
+        std::fs::write(dir.path().join("notes/todo.fork1"), b"remote 1").unwrap();
+        std::fs::write(dir.path().join("notes/todo.fork2"), b"remote 2").unwrap();
+
+        let mut c1 = sample_conflict_record("notes/todo.md");
+        c1.fork_path = Some("notes/todo.fork1".into());
+        let mut c2 = sample_conflict_record("notes/todo.md");
+        c2.fork_path = Some("notes/todo.fork2".into());
+        db.create_conflict(&c1).await.unwrap();
+        db.create_conflict(&c2).await.unwrap();
+
+        // Both saved copies appear in GET /conflicts.
+        let list_req = Request::builder()
+            .method(Method::GET)
+            .uri("/conflicts")
+            .body(Body::empty())
+            .unwrap();
+        let list_resp = super::super::router(state.clone())
+            .oneshot(list_req)
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let items: Vec<ConflictListItem> = serde_json::from_slice(&list_body).unwrap();
+        let forks: Vec<Option<&str>> = items.iter().map(|i| i.fork_path.as_deref()).collect();
+        assert_eq!(
+            forks,
+            vec![Some("notes/todo.fork1"), Some("notes/todo.fork2")],
+            "GET /conflicts must name both saved copies"
+        );
+
+        // Unqualified resolve returns 200 (not 409) and resolves one copy, keeping the other open & named.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/conflicts/notes%2Ftodo.md")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"action":"keep-local"}"#))
+            .unwrap();
+        let resp = super::super::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["resolved"], true);
+        assert_eq!(json["fork_path"], "notes/todo.fork2");
+        assert_eq!(
+            json["other_open_copies"],
+            serde_json::json!(["notes/todo.fork1"])
+        );
+        assert!(
+            json["other_copies_outcome"]
+                .as_str()
+                .map(|s| s.contains("notes/todo.fork1"))
+                .unwrap_or(false),
+            "resolve answer must explain what happened to other copies: {json}"
+        );
+
+        // The first saved copy is still open in GET /conflicts and untouched on disk.
+        let remaining = db.list_unresolved_conflicts().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].fork_path.as_deref(), Some("notes/todo.fork1"));
+        assert_eq!(
+            std::fs::read(dir.path().join("notes/todo.fork1")).unwrap(),
+            b"remote 1"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("notes/todo.fork2")).unwrap(),
+            b"remote 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_remote_and_fork_local_keep_other_distinct_copy_open_and_on_disk() {
+        for action in ["keep-remote", "fork-local"] {
+            let (state, dir) = test_state_with_db().await;
+            let db = state.meta_db().unwrap();
+            std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+            std::fs::write(dir.path().join("notes/todo.md"), b"local text").unwrap();
+            std::fs::write(dir.path().join("notes/todo.fork1"), b"remote 1").unwrap();
+            std::fs::write(dir.path().join("notes/todo.fork2"), b"remote 2").unwrap();
+
+            insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1"))
+                .await;
+            insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork2"))
+                .await;
+
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/conflicts/notes%2Ftodo.md")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"action":"{action}"}}"#)))
+                .unwrap();
+            let resp = super::super::router(state.clone())
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "{action} on same-share copies must return 200, not 409"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["fork_path"], "notes/todo.fork2");
+            assert_eq!(
+                json["other_open_copies"],
+                serde_json::json!(["notes/todo.fork1"])
+            );
+            assert!(
+                json["other_copies_outcome"]
+                    .as_str()
+                    .map(|s| s.contains("notes/todo.fork1"))
+                    .unwrap_or(false),
+                "{action} response must explain what happened to notes/todo.fork1: {json}"
+            );
+
+            // Live file now has remote 2; local was saved as a copy; fork1 is untouched on disk and still open.
+            assert_eq!(
+                std::fs::read(dir.path().join("notes/todo.md")).unwrap(),
+                b"remote 2"
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("notes/todo.fork1")).unwrap(),
+                b"remote 1"
+            );
+            let remaining = db.list_unresolved_conflicts().await.unwrap();
+            assert_eq!(
+                remaining.len(),
+                1,
+                "{action} must leave the other distinct copy open"
+            );
+            assert_eq!(remaining[0].fork_path.as_deref(), Some("notes/todo.fork1"));
+        }
     }
 }

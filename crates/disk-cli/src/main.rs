@@ -236,7 +236,7 @@ pub struct ConflictsListArgs {
     pub addr: Option<std::net::SocketAddr>,
 }
 
-/// `disk conflicts show <path> [--vault <name>] [--addr <ip:port>]` — side-by-side diff.
+/// `disk conflicts show <path> [--vault <name>] [--fork-path <copy>] [--addr <ip:port>]` — side-by-side diff.
 #[derive(clap::Args, Debug)]
 pub struct ConflictsShowArgs {
     /// Vault-relative path of the conflict to show.
@@ -246,6 +246,10 @@ pub struct ConflictsShowArgs {
     /// Share/vault name when the same path exists on multiple shares.
     #[arg(long)]
     pub vault: Option<String>,
+
+    /// Saved-copy path (`fork_path`) to inspect when multiple copies are open.
+    #[arg(long)]
+    pub fork_path: Option<String>,
 
     /// Daemon REST address. Defaults to `127.0.0.1:9444`.
     #[arg(long)]
@@ -262,6 +266,10 @@ pub struct ResolveArgs {
     /// Share/vault name when resolving a single path (required when ambiguous).
     #[arg(long)]
     pub vault: Option<String>,
+
+    /// Saved-copy path (`fork_path`) to resolve when multiple copies are open.
+    #[arg(long, conflicts_with = "all")]
+    pub fork_path: Option<String>,
 
     /// Resolve all unresolved conflicts with the given action. Mutually exclusive with `--path`.
     #[arg(long, conflicts_with = "path")]
@@ -1168,11 +1176,24 @@ async fn main() -> Result<()> {
                 commands::run_conflicts_list(l.addr, l.vault.as_deref()).await
             }
             ConflictsCommand::Resolve(r) => {
-                commands::run_conflicts_resolve(r.addr, r.vault, r.path, r.all, r.action.as_str())
-                    .await
+                commands::run_conflicts_resolve(
+                    r.addr,
+                    r.vault,
+                    r.path,
+                    r.fork_path,
+                    r.all,
+                    r.action.as_str(),
+                )
+                .await
             }
             ConflictsCommand::Show(s) => {
-                commands::run_conflicts_show(s.addr, s.vault.as_deref(), &s.path).await
+                commands::run_conflicts_show(
+                    s.addr,
+                    s.vault.as_deref(),
+                    &s.path,
+                    s.fork_path.as_deref(),
+                )
+                .await
             }
         },
         Some(Command::Archive(args)) => match args.command {
@@ -2079,6 +2100,7 @@ node_id_hint = "from-bf"
             addr,
             None,
             Some("notes/roundtrip.md".into()),
+            None,
             false,
             "keep-local",
         )
@@ -2091,6 +2113,94 @@ node_id_hint = "from-bf"
             remaining.is_empty(),
             "conflict must be resolved after run_conflicts_resolve"
         );
+    }
+
+    #[tokio::test]
+    async fn conflicts_cli_keeps_other_copy_open_on_single_resolve_and_clears_both_on_all() {
+        use disk_core::types::ConflictRecord;
+        use std::net::SocketAddr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = disk_core::MetaDb::open(&dir.path().join("meta.db"))
+            .await
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+        std::fs::write(dir.path().join("notes/todo.md"), b"local").unwrap();
+        std::fs::write(dir.path().join("notes/todo.fork1"), b"remote 1").unwrap();
+        std::fs::write(dir.path().join("notes/todo.fork2"), b"remote 2").unwrap();
+
+        for fork in ["notes/todo.fork1", "notes/todo.fork2"] {
+            let rec = ConflictRecord {
+                id: None,
+                vault_id: "default".into(),
+                path: "notes/todo.md".into(),
+                conflict_type: "Concurrent".into(),
+                local_hash: None,
+                remote_hash: None,
+                base_hash: None,
+                resolution: None,
+                fork_path: Some(fork.into()),
+                resolved: false,
+                created_at: 0,
+                resolved_at: None,
+            };
+            db.create_conflict(&rec).await.unwrap();
+        }
+        let db_ref = std::sync::Arc::new(db.clone());
+
+        let (state, _, _) = disk_client::DaemonState::new("test-node", "v0");
+        let state = state
+            .with_meta_db(db)
+            .with_vault_root(dir.path().to_path_buf());
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let shutdown = futures::future::pending::<()>();
+        let local_addr = disk_client::serve(state, bind, shutdown).await.unwrap();
+        let addr = Some(local_addr);
+
+        commands::run_conflicts_list(addr, None).await.unwrap();
+        commands::run_conflicts_show(addr, None, "notes/todo.md", Some("notes/todo.fork1"))
+            .await
+            .unwrap();
+
+        // Resolving one copy leaves the other copy open.
+        commands::run_conflicts_resolve(
+            addr,
+            None,
+            Some("notes/todo.md".into()),
+            Some("notes/todo.fork1".into()),
+            false,
+            "keep-local",
+        )
+        .await
+        .unwrap();
+        let after_one = db_ref.list_unresolved_conflicts().await.unwrap();
+        assert_eq!(after_one.len(), 1);
+        assert_eq!(after_one[0].fork_path.as_deref(), Some("notes/todo.fork2"));
+
+        // Re-add fork1 so --all exercises two distinct copies on the same path.
+        db_ref
+            .create_conflict(&ConflictRecord {
+                id: None,
+                vault_id: "default".into(),
+                path: "notes/todo.md".into(),
+                conflict_type: "Concurrent".into(),
+                local_hash: None,
+                remote_hash: None,
+                base_hash: None,
+                resolution: None,
+                fork_path: Some("notes/todo.fork1".into()),
+                resolved: false,
+                created_at: 0,
+                resolved_at: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(db_ref.list_unresolved_conflicts().await.unwrap().len(), 2);
+
+        commands::run_conflicts_resolve(addr, None, None, None, true, "keep-local")
+            .await
+            .unwrap();
+        assert!(db_ref.list_unresolved_conflicts().await.unwrap().is_empty());
     }
 
     #[test]

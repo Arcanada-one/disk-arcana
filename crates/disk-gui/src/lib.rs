@@ -22,7 +22,7 @@ pub mod conflicts_client;
 pub mod settings;
 pub mod status_client;
 
-pub use conflicts_client::{fetch_conflicts, resolve_conflict};
+pub use conflicts_client::{fetch_conflicts, resolve_conflict, resolve_conflict_copy};
 pub use settings::GuiSettings;
 pub use status_client::fetch_status;
 

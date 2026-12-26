@@ -213,6 +213,7 @@ pub async fn run_conflicts_resolve(
     addr: Option<SocketAddr>,
     vault: Option<String>,
     path: Option<String>,
+    fork_path: Option<String>,
     all: bool,
     action: &str,
 ) -> Result<()> {
@@ -220,7 +221,7 @@ pub async fn run_conflicts_resolve(
     let client = reqwest::Client::new();
 
     if all {
-        // Fetch all unresolved conflicts then resolve each with its vault_id.
+        // Fetch all unresolved conflicts then resolve each copy with its vault_id and fork_path.
         let list_url = format!("http://{addr}/conflicts");
         let resp = send_with_retry(addr, || client.get(&list_url)).await?;
         let status = resp.status();
@@ -238,6 +239,7 @@ pub async fn run_conflicts_resolve(
                 addr,
                 Some(item.vault_id.as_str()),
                 &item.path,
+                item.fork_path.as_deref(),
                 action,
                 &client,
             )
@@ -248,26 +250,43 @@ pub async fn run_conflicts_resolve(
             items.len()
         );
     } else if let Some(p) = path {
-        resolve_one(addr, vault.as_deref(), &p, action, &client).await?;
+        let resp = resolve_one(
+            addr,
+            vault.as_deref(),
+            &p,
+            fork_path.as_deref(),
+            action,
+            &client,
+        )
+        .await?;
         let vault_hint = vault
             .as_deref()
             .map(|v| format!(" (vault '{v}')"))
             .unwrap_or_default();
-        println!("resolved conflict at '{p}'{vault_hint} with action '{action}'");
+        let copy_hint = resp
+            .get("fork_path")
+            .and_then(|v| v.as_str())
+            .map(|fp| format!(" [copy: {fp}]"))
+            .unwrap_or_default();
+        println!("resolved conflict at '{p}'{vault_hint}{copy_hint} with action '{action}'");
+        if let Some(outcome) = resp.get("other_copies_outcome").and_then(|v| v.as_str()) {
+            println!("note: {outcome}");
+        }
     } else {
         anyhow::bail!("either --path <path> or --all is required");
     }
     Ok(())
 }
 
-/// `disk conflicts show --path <path> [--vault <name>] [--addr <ip:port>]` — side-by-side diff.
+/// `disk conflicts show --path <path> [--vault <name>] [--fork-path <copy>] [--addr <ip:port>]` — side-by-side diff.
 pub async fn run_conflicts_show(
     addr: Option<SocketAddr>,
     vault: Option<&str>,
     path: &str,
+    fork_path: Option<&str>,
 ) -> Result<()> {
     let addr = addr.unwrap_or_else(default_addr);
-    let api_path = conflict_api_path(vault, path, "/diff");
+    let api_path = conflict_diff_api_path(vault, path, fork_path);
     let url = format!("http://{addr}{api_path}");
     let client = reqwest::Client::new();
     let resp = send_with_retry(addr, || client.get(&url)).await?;
@@ -291,11 +310,19 @@ pub async fn run_conflicts_show(
         .get("fork_path")
         .and_then(|v| v.as_str())
         .unwrap_or("<unknown>");
+    let other_open_copies: Vec<&str> = body
+        .get("other_open_copies")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
     let local_error = body.get("local_error").and_then(|v| v.as_str());
     let fork_error = body.get("fork_error").and_then(|v| v.as_str());
 
     println!("conflict: {path}");
     println!("fork:     {fork_path}");
+    if !other_open_copies.is_empty() {
+        println!("other open copies: {}", other_open_copies.join(", "));
+    }
     println!("{}", "─".repeat(80));
 
     if let Some(e) = local_error {
@@ -323,12 +350,16 @@ async fn resolve_one(
     addr: SocketAddr,
     vault_id: Option<&str>,
     path: &str,
+    fork_path: Option<&str>,
     action: &str,
     client: &reqwest::Client,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     let api_path = conflict_api_path(vault_id, path, "");
     let url = format!("http://{addr}{api_path}");
-    let body = serde_json::json!({ "action": action });
+    let body = disk_client::ResolveRequest {
+        action: action.to_string(),
+        fork_path: fork_path.map(str::to_string),
+    };
     let resp = send_with_retry(addr, || client.post(&url).json(&body)).await?;
     let status = resp.status();
     if !status.is_success() {
@@ -338,7 +369,36 @@ async fn resolve_one(
             .unwrap_or_default();
         anyhow::bail!("POST {api_path} ({path}{vault_hint}) returned HTTP {status}: {text}");
     }
-    Ok(())
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({ "resolved": true }));
+    Ok(json)
+}
+
+/// Build the REST path for conflict diff with an optional `fork_path` query parameter.
+pub fn conflict_diff_api_path(
+    vault_id: Option<&str>,
+    path: &str,
+    fork_path: Option<&str>,
+) -> String {
+    let base = conflict_api_path(vault_id, path, "/diff");
+    match fork_path {
+        Some(fp) => format!("{base}?fork_path={}", percent_encode_query_value(fp)),
+        None => base,
+    }
+}
+
+fn percent_encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Build the REST path for conflict resolve or diff endpoints.
@@ -395,6 +455,18 @@ mod tests {
         assert_eq!(
             conflict_api_path(None, "notes/todo.md", ""),
             "/conflicts/notes%2Ftodo.md"
+        );
+    }
+
+    #[test]
+    fn conflict_diff_api_path_encodes_optional_fork_path() {
+        assert_eq!(
+            conflict_diff_api_path(None, "notes/todo.md", None),
+            "/conflicts/notes%2Ftodo.md/diff"
+        );
+        assert_eq!(
+            conflict_diff_api_path(Some("docs"), "notes/todo.md", Some("notes/todo.fork 1")),
+            "/conflicts/docs/notes%2Ftodo.md/diff?fork_path=notes%2Ftodo.fork%201"
         );
     }
 
