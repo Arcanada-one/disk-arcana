@@ -50,7 +50,9 @@ var ConflictModal = class extends import_obsidian.Modal {
   renderConflict(conflict) {
     const row = this.contentEl.createDiv({ cls: "disk-arcana-conflict" });
     row.createEl("strong", { text: `${conflict.vault_id}: ${conflict.path}` });
-    row.createEl("div", { text: conflict.conflict_type });
+    row.createEl("div", {
+      text: conflict.fork_path ? `${conflict.conflict_type} (${conflict.fork_path})` : conflict.conflict_type
+    });
     const diff = row.createDiv({ cls: "disk-arcana-diff-grid" });
     const local = diff.createEl("pre", { cls: "disk-arcana-diff" });
     const remote = diff.createEl("pre", { cls: "disk-arcana-diff" });
@@ -74,10 +76,11 @@ var ConflictModal = class extends import_obsidian.Modal {
   */
   async showDiff(conflict, localTarget, remoteTarget) {
     try {
-      const diff = await this.client.conflictDiff(conflict.vault_id, conflict.path);
+      const diff = await this.client.conflictDiff(conflict.vault_id, conflict.path, conflict.fork_path);
       localTarget.setText(`LOCAL
 ${diff.local_content}`);
-      remoteTarget.setText(`REMOTE FORK
+      const remoteHeader = diff.fork_path ? `REMOTE FORK (${diff.fork_path})` : "REMOTE FORK";
+      remoteTarget.setText(`${remoteHeader}
 ${diff.fork_content}`);
     } catch (error) {
       localTarget.setText(`Diff unavailable: ${message(error)}`);
@@ -92,9 +95,10 @@ ${diff.fork_content}`);
   */
   async resolve(conflict, action, row) {
     try {
-      await this.client.resolve(conflict.vault_id, conflict.path, action);
+      await this.client.resolve(conflict.vault_id, conflict.path, action, conflict.fork_path);
       row.remove();
-      new import_obsidian.Notice(`Resolved ${conflict.path} with ${action}`);
+      const copyLabel = conflict.fork_path ? ` (${conflict.fork_path})` : "";
+      new import_obsidian.Notice(`Resolved ${conflict.path}${copyLabel} with ${action}`);
     } catch (error) {
       new import_obsidian.Notice(`Resolution failed: ${message(error)}`);
     }
@@ -162,25 +166,29 @@ var DaemonClient = class {
   /** @preserve
   * @param {string} vaultId
   * @param {string} path
+  * @param {string | null} [forkPath]
   * @returns {Promise<import("./src/contracts").ConflictDiff>}
   */
-  conflictDiff(vaultId, path) {
+  conflictDiff(vaultId, path, forkPath) {
+    const query = forkPath ? `?fork_path=${encodeURIComponent(forkPath)}` : "";
     return this.json(
       "GET",
-      `/conflicts/${encodeURIComponent(vaultId)}/${encodeURIComponent(path)}/diff`
+      `/conflicts/${encodeURIComponent(vaultId)}/${encodeURIComponent(path)}/diff${query}`
     );
   }
   /** @preserve
   * @param {string} vaultId
   * @param {string} path
   * @param {import("./src/contracts").ConflictAction} action
+  * @param {string | null} [forkPath]
   * @returns {Promise<void>}
   */
-  async resolve(vaultId, path, action) {
+  async resolve(vaultId, path, action, forkPath) {
+    const payload = forkPath ? { action, fork_path: forkPath } : { action };
     await this.json(
       "POST",
       `/conflicts/${encodeURIComponent(vaultId)}/${encodeURIComponent(path)}`,
-      { action }
+      payload
     );
   }
   /** @preserve
@@ -211,11 +219,39 @@ var DaemonClient = class {
       throw: false
     });
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(`Disk Arcana daemon returned HTTP ${response.status}`);
+      const detail = safeExtractDaemonError(response);
+      throw new Error(
+        detail ? `Disk Arcana daemon returned HTTP ${response.status}: ${detail}` : `Disk Arcana daemon returned HTTP ${response.status}`
+      );
     }
     return response.json;
   }
 };
+/** @preserve
+ * @param {import("obsidian").RequestUrlResponse} response
+ * @returns {string | null}
+ */
+function safeExtractDaemonError(response) {
+  try {
+    return extractDaemonError(response.json);
+  } catch {
+    return null;
+  }
+}
+/** @preserve
+ * @param {unknown} payload
+ * @returns {string | null}
+ */
+function extractDaemonError(payload) {
+  if (typeof payload !== "object" || payload === null) return null;
+  if ("error" in payload && typeof payload.error === "string" && payload.error.trim().length > 0) {
+    return payload.error.trim();
+  }
+  if ("reason" in payload && typeof payload.reason === "string" && payload.reason.trim().length > 0) {
+    return payload.reason.trim();
+  }
+  return null;
+}
 
 // src/settings.ts
 var import_obsidian2 = require("obsidian");

@@ -2203,6 +2203,87 @@ node_id_hint = "from-bf"
         assert!(db_ref.list_unresolved_conflicts().await.unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn resolve_all_keep_remote_enforces_oldest_to_newest_order_even_when_server_reverses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Mock server returns NEWER first and OLDER second to prove the CLI sorts deterministically.
+        let server = tokio::spawn(async move {
+            let mut posted_forks: Vec<String> = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.starts_with("GET /conflicts ") {
+                    let body = serde_json::json!([
+                        {
+                            "id": 2,
+                            "vault_id": "default",
+                            "path": "notes/todo.md",
+                            "conflict_type": "Concurrent",
+                            "fork_path": "notes/todo.fork-newer",
+                            "created_at": 200
+                        },
+                        {
+                            "id": 1,
+                            "vault_id": "default",
+                            "path": "notes/todo.md",
+                            "conflict_type": "Concurrent",
+                            "fork_path": "notes/todo.fork-older",
+                            "created_at": 100
+                        }
+                    ])
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if req.starts_with("POST /conflicts/") {
+                    let body_start = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req.len());
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(req[body_start..].trim()).unwrap();
+                    let fp = parsed["fork_path"].as_str().unwrap_or("").to_string();
+                    posted_forks.push(fp.clone());
+                    let body = serde_json::json!({
+                        "resolved": true,
+                        "vault_id": "default",
+                        "path": "notes/todo.md",
+                        "fork_path": fp,
+                        "action": "keep-remote"
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+                let _ = sock.flush().await;
+            }
+            posted_forks
+        });
+
+        commands::run_conflicts_resolve(Some(addr), None, None, None, true, "keep-remote")
+            .await
+            .unwrap();
+        let posted_forks = server.await.unwrap();
+        assert_eq!(
+            posted_forks,
+            vec![
+                "notes/todo.fork-older".to_string(),
+                "notes/todo.fork-newer".to_string()
+            ],
+            "CLI must apply copies in fixed oldest-to-newest order regardless of server listing order"
+        );
+    }
+
     #[test]
     fn cli_parses_versions_list() {
         let cli = Cli::try_parse_from([

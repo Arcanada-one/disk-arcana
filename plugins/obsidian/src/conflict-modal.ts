@@ -37,7 +37,11 @@ export class ConflictModal extends Modal {
   private renderConflict(conflict: ConflictItem): void {
     const row = this.contentEl.createDiv({ cls: "disk-arcana-conflict" });
     row.createEl("strong", { text: `${conflict.vault_id}: ${conflict.path}` });
-    row.createEl("div", { text: conflict.conflict_type });
+    row.createEl("div", {
+      text: conflict.fork_path
+        ? `${conflict.conflict_type} (${conflict.fork_path})`
+        : conflict.conflict_type
+    });
     const diff = row.createDiv({ cls: "disk-arcana-diff-grid" });
     const local = diff.createEl("pre", { cls: "disk-arcana-diff" });
     const remote = diff.createEl("pre", { cls: "disk-arcana-diff" });
@@ -60,9 +64,10 @@ export class ConflictModal extends Modal {
     remoteTarget: HTMLElement
   ): Promise<void> {
     try {
-      const diff = await this.client.conflictDiff(conflict.vault_id, conflict.path);
+      const diff = await this.client.conflictDiff(conflict.vault_id, conflict.path, conflict.fork_path);
       localTarget.setText(`LOCAL\n${diff.local_content}`);
-      remoteTarget.setText(`REMOTE FORK\n${diff.fork_content}`);
+      const remoteHeader = diff.fork_path ? `REMOTE FORK (${diff.fork_path})` : "REMOTE FORK";
+      remoteTarget.setText(`${remoteHeader}\n${diff.fork_content}`);
     } catch (error) {
       localTarget.setText(`Diff unavailable: ${message(error)}`);
       remoteTarget.setText("REMOTE FORK\nunavailable");
@@ -75,9 +80,10 @@ export class ConflictModal extends Modal {
     row: HTMLElement
   ): Promise<void> {
     try {
-      await this.client.resolve(conflict.vault_id, conflict.path, action);
+      await this.client.resolve(conflict.vault_id, conflict.path, action, conflict.fork_path);
       row.remove();
-      new Notice(`Resolved ${conflict.path} with ${action}`);
+      const copyLabel = conflict.fork_path ? ` (${conflict.fork_path})` : "";
+      new Notice(`Resolved ${conflict.path}${copyLabel} with ${action}`);
     } catch (error) {
       new Notice(`Resolution failed: ${message(error)}`);
     }

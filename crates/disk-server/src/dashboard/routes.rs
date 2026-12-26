@@ -68,6 +68,8 @@ pub struct DashboardConflict {
 #[derive(Debug, Deserialize)]
 pub struct ResolveConflictRequest {
     pub action: String,
+    #[serde(default)]
+    pub fork_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +77,8 @@ pub struct ResolveConflictResponse {
     pub resolved: bool,
     pub id: i64,
     pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_path: Option<String>,
 }
 
 pub async fn resolve_conflict(
@@ -110,6 +114,15 @@ async fn resolve_conflict_inner(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
         .ok_or((StatusCode::NOT_FOUND, "conflict not found"))?;
 
+    if let Some(ref expected_fork) = body.fork_path {
+        if conflict.fork_path.as_deref() != Some(expected_fork.as_str()) {
+            return Err((
+                StatusCode::CONFLICT,
+                "conflict copy mismatch; refresh and retry",
+            ));
+        }
+    }
+
     state
         .meta_db
         .resolve_conflict(id, &body.action)
@@ -120,6 +133,7 @@ async fn resolve_conflict_inner(
         resolved: true,
         id: conflict.id.unwrap_or(id),
         action: body.action,
+        fork_path: conflict.fork_path,
     })
 }
 
@@ -448,5 +462,124 @@ mod integration_tests {
             assert_eq!(summary["conflicts"].as_array().unwrap().len(), 0);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn dashboard_resolve_conflict_targets_named_copy_and_rejects_mismatch() {
+        let dir = tempdir().unwrap();
+        let db = MetaDb::open(&dir.path().join("dash-two-copies.sqlite"))
+            .await
+            .unwrap();
+        let seed_db = db.clone();
+
+        with_dashboard_server(db, |addr| async move {
+            let base = format!("http://{addr}");
+            let client = reqwest::Client::new();
+
+            let signup: Value = client
+                .post(format!("{base}/auth/signup"))
+                .json(&serde_json::json!({
+                    "email": "two-copies@example.com",
+                    "password": "secure-pass",
+                    "tenant_id": "two-copies-corp"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let token = signup["access_token"].as_str().unwrap();
+
+            let c1 = ConflictRecord {
+                id: None,
+                vault_id: "default".into(),
+                path: "notes/a.md".into(),
+                conflict_type: "Concurrent".into(),
+                local_hash: None,
+                remote_hash: None,
+                base_hash: None,
+                resolution: None,
+                fork_path: Some("notes/a.fork-older".into()),
+                resolved: false,
+                created_at: 100,
+                resolved_at: None,
+            };
+            let c2 = ConflictRecord {
+                fork_path: Some("notes/a.fork-newer".into()),
+                created_at: 200,
+                ..c1.clone()
+            };
+            let id1 = seed_db
+                .create_conflict_scoped(Some("two-copies-corp"), &c1)
+                .await
+                .unwrap();
+            let id2 = seed_db
+                .create_conflict_scoped(Some("two-copies-corp"), &c2)
+                .await
+                .unwrap();
+
+            // Mismatched fork_path must be rejected with 409 without closing either row.
+            let mismatch = client
+                .post(format!("{base}/dashboard/conflicts/{id1}/resolve"))
+                .bearer_auth(token)
+                .json(&serde_json::json!({
+                    "action": "keep-remote",
+                    "fork_path": "notes/a.fork-newer"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(mismatch.status(), 409);
+
+            // Matching fork_path closes only the targeted copy (older id1), leaving newer id2 open.
+            let ok_resp: Value = client
+                .post(format!("{base}/dashboard/conflicts/{id1}/resolve"))
+                .bearer_auth(token)
+                .json(&serde_json::json!({
+                    "action": "keep-remote",
+                    "fork_path": "notes/a.fork-older"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(ok_resp["resolved"], true);
+            assert_eq!(ok_resp["id"], id1);
+            assert_eq!(ok_resp["fork_path"], "notes/a.fork-older");
+
+            let summary: Value = client
+                .get(format!("{base}/dashboard/summary"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let remaining = summary["conflicts"].as_array().unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0]["id"], id2);
+            assert_eq!(remaining[0]["fork_path"], "notes/a.fork-newer");
+        })
+        .await;
+
+        let html = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/www/dashboard/index.html"),
+        )
+        .unwrap();
+        assert!(
+            html.contains("data-fork-path") && html.contains("fork_path"),
+            "dashboard HTML resolve buttons must carry and send fork_path"
+        );
     }
 }

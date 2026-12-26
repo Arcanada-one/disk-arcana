@@ -45,18 +45,25 @@ export class DaemonClient {
     return this.json<ConflictItem[]>("GET", "/conflicts");
   }
 
-  conflictDiff(vaultId: string, path: string): Promise<ConflictDiff> {
+  conflictDiff(vaultId: string, path: string, forkPath?: string | null): Promise<ConflictDiff> {
+    const query = forkPath ? `?fork_path=${encodeURIComponent(forkPath)}` : "";
     return this.json<ConflictDiff>(
       "GET",
-      `/conflicts/${encodeURIComponent(vaultId)}/${encodeURIComponent(path)}/diff`
+      `/conflicts/${encodeURIComponent(vaultId)}/${encodeURIComponent(path)}/diff${query}`
     );
   }
 
-  async resolve(vaultId: string, path: string, action: ConflictAction): Promise<void> {
+  async resolve(
+    vaultId: string,
+    path: string,
+    action: ConflictAction,
+    forkPath?: string | null
+  ): Promise<void> {
+    const payload = forkPath ? { action, fork_path: forkPath } : { action };
     await this.json(
       "POST",
       `/conflicts/${encodeURIComponent(vaultId)}/${encodeURIComponent(path)}`,
-      { action }
+      payload
     );
   }
 
@@ -77,8 +84,32 @@ export class DaemonClient {
       throw: false
     });
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(`Disk Arcana daemon returned HTTP ${response.status}`);
+      const detail = safeExtractDaemonError(response);
+      throw new Error(
+        detail
+          ? `Disk Arcana daemon returned HTTP ${response.status}: ${detail}`
+          : `Disk Arcana daemon returned HTTP ${response.status}`
+      );
     }
     return response.json;
   }
+}
+
+function safeExtractDaemonError(response: RequestUrlResponse): string | null {
+  try {
+    return extractDaemonError(response.json);
+  } catch {
+    return null;
+  }
+}
+
+function extractDaemonError(payload: unknown): string | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  if ("error" in payload && typeof payload.error === "string" && payload.error.trim().length > 0) {
+    return payload.error.trim();
+  }
+  if ("reason" in payload && typeof payload.reason === "string" && payload.reason.trim().length > 0) {
+    return payload.reason.trim();
+  }
+  return null;
 }

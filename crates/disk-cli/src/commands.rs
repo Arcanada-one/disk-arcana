@@ -234,8 +234,11 @@ pub async fn run_conflicts_resolve(
             println!("no unresolved conflicts");
             return Ok(());
         }
-        for item in &items {
-            resolve_one(
+        let ordered = order_conflicts_for_resolve_all(items);
+        let mut applied_by_path: std::collections::BTreeMap<(String, String), Vec<String>> =
+            std::collections::BTreeMap::new();
+        for item in &ordered {
+            let resp = resolve_one(
                 addr,
                 Some(item.vault_id.as_str()),
                 &item.path,
@@ -244,11 +247,47 @@ pub async fn run_conflicts_resolve(
                 &client,
             )
             .await?;
+            let copy_name = resp
+                .get("fork_path")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| item.fork_path.clone());
+            if let Some(copy) = copy_name {
+                applied_by_path
+                    .entry((item.vault_id.clone(), item.path.clone()))
+                    .or_default()
+                    .push(copy);
+            }
         }
         println!(
             "resolved {} conflict(s) with action '{action}'",
-            items.len()
+            ordered.len()
         );
+        if matches!(action, "keep-remote" | "fork-local" | "merge") {
+            for ((vault_id, path), copies) in &applied_by_path {
+                if let Some(final_copy) = copies.last() {
+                    if action == "merge" {
+                        if copies.len() > 1 {
+                            println!(
+                                "merged '{path}' (vault '{vault_id}') oldest-to-newest ({}); last applied copy: '{final_copy}'",
+                                copies.join(" -> ")
+                            );
+                        } else {
+                            println!("merged '{path}' (vault '{vault_id}') with '{final_copy}'");
+                        }
+                    } else if copies.len() > 1 {
+                        println!(
+                            "live file '{path}' (vault '{vault_id}') now contains newest copy '{final_copy}' (applied oldest-to-newest: {})",
+                            copies.join(" -> ")
+                        );
+                    } else {
+                        println!(
+                            "live file '{path}' (vault '{vault_id}') now contains '{final_copy}'"
+                        );
+                    }
+                }
+            }
+        }
     } else if let Some(p) = path {
         let resp = resolve_one(
             addr,
@@ -343,6 +382,58 @@ pub async fn run_conflicts_show(
     }
 
     Ok(())
+}
+
+/// Deduplicate open conflict items per `(vault_id, path, fork_path)` and order
+/// them deterministically by `(vault_id, path, created_at, id, fork_path)` so
+/// that `resolve --all` always applies multiple copies of one path oldest to
+/// newest (leaving the newest saved copy in the live file for `keep-remote`
+/// and `fork-local`).
+fn order_conflicts_for_resolve_all(
+    items: Vec<disk_client::ConflictListItem>,
+) -> Vec<disk_client::ConflictListItem> {
+    let mut by_copy: std::collections::HashMap<
+        (String, String, Option<String>),
+        disk_client::ConflictListItem,
+    > = std::collections::HashMap::new();
+    for item in items {
+        let key = (
+            item.vault_id.clone(),
+            item.path.clone(),
+            item.fork_path.clone(),
+        );
+        match by_copy.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(item);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let existing = slot.get();
+                if (item.created_at, item.id) > (existing.created_at, existing.id) {
+                    slot.insert(item);
+                }
+            }
+        }
+    }
+    let mut ordered: Vec<disk_client::ConflictListItem> = by_copy.into_values().collect();
+    ordered.sort_by(|a, b| {
+        (
+            &a.vault_id,
+            &a.path,
+            a.created_at,
+            a.id,
+            a.fork_path.is_some(),
+            a.fork_path.as_deref().unwrap_or(""),
+        )
+            .cmp(&(
+                &b.vault_id,
+                &b.path,
+                b.created_at,
+                b.id,
+                b.fork_path.is_some(),
+                b.fork_path.as_deref().unwrap_or(""),
+            ))
+    });
+    ordered
 }
 
 /// POST `/conflicts/{vault}/{path}` (or legacy `/conflicts/{path}`) with the given action.
@@ -468,6 +559,43 @@ mod tests {
             conflict_diff_api_path(Some("docs"), "notes/todo.md", Some("notes/todo.fork 1")),
             "/conflicts/docs/notes%2Ftodo.md/diff?fork_path=notes%2Ftodo.fork%201"
         );
+    }
+
+    #[test]
+    fn order_conflicts_for_resolve_all_sorts_oldest_to_newest_and_deduplicates_copy() {
+        let items = vec![
+            disk_client::ConflictListItem {
+                id: 3,
+                vault_id: "default".into(),
+                path: "notes/todo.md".into(),
+                conflict_type: "Concurrent".into(),
+                fork_path: Some("notes/todo.fork-newer".into()),
+                created_at: 200,
+            },
+            disk_client::ConflictListItem {
+                id: 1,
+                vault_id: "default".into(),
+                path: "notes/todo.md".into(),
+                conflict_type: "Concurrent".into(),
+                fork_path: Some("notes/todo.fork-older".into()),
+                created_at: 100,
+            },
+            disk_client::ConflictListItem {
+                id: 2,
+                vault_id: "default".into(),
+                path: "notes/todo.md".into(),
+                conflict_type: "Concurrent".into(),
+                fork_path: Some("notes/todo.fork-older".into()),
+                created_at: 100,
+            },
+        ];
+        let ordered = order_conflicts_for_resolve_all(items);
+        let forks: Vec<Option<&str>> = ordered.iter().map(|i| i.fork_path.as_deref()).collect();
+        assert_eq!(
+            forks,
+            vec![Some("notes/todo.fork-older"), Some("notes/todo.fork-newer"),]
+        );
+        assert_eq!(ordered[0].id, 2);
     }
 
     /// Reserve an OS-assigned loopback port, then release it so a connect to it

@@ -206,6 +206,24 @@ async fn resolve_conflict(
         )
             .into_response();
     }
+    if body.fork_path.is_none() && writes_live_file(&body.action) {
+        let open_copies = collect_distinct_fork_paths(&matching, None);
+        if open_copies.len() > 1 {
+            let error = format!(
+                "Multiple saved copies are open for '{raw_path}'; pick a copy (fork_path): {}",
+                open_copies.join(", ")
+            );
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "resolved": false,
+                    "error": error,
+                    "copies": open_copies,
+                })),
+            )
+                .into_response();
+        }
+    }
     let row = match select_conflict_row_for_copy(&matching, body.fork_path.as_deref()) {
         Some(r) => r.clone(),
         None => {
@@ -252,7 +270,7 @@ async fn resolve_conflict(
                     .into_response();
             }
         }
-    } else if matches!(body.action.as_str(), "keep-remote" | "fork-local" | "merge") {
+    } else if writes_live_file(&body.action) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"error": format!("storage root unavailable for share '{}'", row.vault_id)})),
@@ -758,6 +776,11 @@ fn is_valid_action(action: &str) -> bool {
         action,
         "fork-local" | "fork-remote" | "merge" | "keep-local" | "keep-remote"
     )
+}
+
+/// Resolution actions that write or replace the live file on disk.
+fn writes_live_file(action: &str) -> bool {
+    matches!(action, "keep-remote" | "fork-local" | "merge")
 }
 
 #[cfg(test)]
@@ -1513,7 +1536,9 @@ mod tests {
                 .method(Method::POST)
                 .uri("/conflicts/notes%2Ftodo.md")
                 .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"action":"{action}"}}"#)))
+                .body(Body::from(format!(
+                    r#"{{"action":"{action}","fork_path":"notes/todo.fork2"}}"#
+                )))
                 .unwrap();
             let resp = super::super::router(state.clone())
                 .oneshot(req)
@@ -1555,6 +1580,124 @@ mod tests {
                 "{action} must leave the other distinct copy open"
             );
             assert_eq!(remaining[0].fork_path.as_deref(), Some("notes/todo.fork1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn live_file_actions_without_fork_path_return_409_with_copies_when_multiple_copies_open()
+    {
+        for action in ["keep-remote", "fork-local", "merge"] {
+            for uri in [
+                "/conflicts/notes%2Ftodo.md",
+                "/conflicts/default/notes%2Ftodo.md",
+            ] {
+                let (state, dir) = test_state_with_db().await;
+                let db = state.meta_db().unwrap();
+                std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+                std::fs::write(dir.path().join("notes/todo.md"), b"local text").unwrap();
+                std::fs::write(dir.path().join("notes/todo.fork1"), b"remote 1").unwrap();
+                std::fs::write(dir.path().join("notes/todo.fork2"), b"remote 2").unwrap();
+
+                insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1"))
+                    .await;
+                insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork2"))
+                    .await;
+
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"action":"{action}"}}"#)))
+                    .unwrap();
+                let resp = super::super::router(state.clone())
+                    .oneshot(req)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::CONFLICT,
+                    "{action} without fork_path on {uri} with two distinct copies must return 409"
+                );
+
+                let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(json["resolved"], serde_json::json!(false));
+                assert_eq!(
+                    json["copies"],
+                    serde_json::json!(["notes/todo.fork1", "notes/todo.fork2"]),
+                    "409 must include the list of open copies: {json}"
+                );
+                let err_msg = json["error"].as_str().unwrap_or("");
+                assert!(
+                    !err_msg.is_empty()
+                        && err_msg.contains("notes/todo.fork1")
+                        && err_msg.contains("notes/todo.fork2"),
+                    "409 error must be short and list the open copies: {json}"
+                );
+
+                // Nothing written to disk and no conflict row closed.
+                assert_eq!(
+                    std::fs::read(dir.path().join("notes/todo.md")).unwrap(),
+                    b"local text",
+                    "live file must remain untouched on 409 for {action}"
+                );
+                assert!(
+                    copies_of(&dir.path().join("notes"), "todo").is_empty(),
+                    "no local-fork backup may be written on 409 for {action}"
+                );
+                assert_eq!(
+                    unresolved(&state).await,
+                    2,
+                    "both conflict rows must remain open on 409 for {action}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_file_actions_without_fork_path_succeed_for_single_copy_and_duplicates_of_one_copy(
+    ) {
+        for action in ["keep-remote", "fork-local", "merge"] {
+            // Single copy -> 200 OK.
+            {
+                let (state, dir) = test_state_with_db().await;
+                let db = state.meta_db().unwrap();
+                std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+                std::fs::write(dir.path().join("notes/todo.md"), b"local text").unwrap();
+                std::fs::write(dir.path().join("notes/todo.fork1"), b"remote 1").unwrap();
+                insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1"))
+                    .await;
+
+                let status = post_action(&state, "default/notes%2Ftodo.md", action).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{action} without fork_path must succeed with 200 for a single open copy"
+                );
+                assert_eq!(unresolved(&state).await, 0);
+            }
+
+            // Duplicate rows naming the SAME single copy -> 200 OK.
+            {
+                let (state, dir) = test_state_with_db().await;
+                let db = state.meta_db().unwrap();
+                std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+                std::fs::write(dir.path().join("notes/todo.md"), b"local text").unwrap();
+                std::fs::write(dir.path().join("notes/todo.fork1"), b"remote 1").unwrap();
+                insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1"))
+                    .await;
+                insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1"))
+                    .await;
+                assert_eq!(unresolved(&state).await, 2);
+
+                let status = post_action(&state, "default/notes%2Ftodo.md", action).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{action} without fork_path must succeed with 200 for duplicates of one copy"
+                );
+                assert_eq!(unresolved(&state).await, 0);
+            }
         }
     }
 }
