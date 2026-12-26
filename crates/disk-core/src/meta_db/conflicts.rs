@@ -19,11 +19,61 @@ impl MetaDb {
     }
 
     /// Tenant-scoped conflict insert (DISK-0017 slice 3).
+    ///
+    /// When `c.resolved` is `false` and an unresolved row already exists for
+    /// the same `(tenant_id, vault_id, path)`, updates that open row in place
+    /// and returns its existing `id` instead of inserting a duplicate.
     pub async fn create_conflict_scoped(
         &self,
         tenant_id: Option<&str>,
         c: &ConflictRecord,
     ) -> Result<i64, MetaDbError> {
+        let mut tx = self.pool.begin().await?;
+
+        if !c.resolved {
+            let existing: Option<i64> = sqlx::query_scalar(
+                r#"
+                SELECT id
+                  FROM conflicts
+                 WHERE tenant_id IS ?1
+                   AND vault_id = ?2
+                   AND path = ?3
+                   AND resolved = 0
+                 ORDER BY id DESC
+                 LIMIT 1
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(&c.vault_id)
+            .bind(&c.path)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some(existing_id) = existing {
+                sqlx::query(
+                    r#"
+                    UPDATE conflicts
+                       SET conflict_type = ?1,
+                           local_hash = COALESCE(?2, local_hash),
+                           remote_hash = COALESCE(?3, remote_hash),
+                           base_hash = COALESCE(?4, base_hash),
+                           fork_path = COALESCE(?5, fork_path)
+                     WHERE id = ?6
+                    "#,
+                )
+                .bind(&c.conflict_type)
+                .bind(c.local_hash.map(|h| h.to_vec()))
+                .bind(c.remote_hash.map(|h| h.to_vec()))
+                .bind(c.base_hash.map(|h| h.to_vec()))
+                .bind(c.fork_path.clone())
+                .bind(existing_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(existing_id);
+            }
+        }
+
         let now = unix_now();
         let row = sqlx::query(
             r#"
@@ -47,9 +97,10 @@ impl MetaDb {
         .bind(if c.resolved { 1i32 } else { 0 })
         .bind(now)
         .bind(c.resolved_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         let id: i64 = row.try_get("id")?;
+        tx.commit().await?;
         Ok(id)
     }
 
@@ -61,7 +112,7 @@ impl MetaDb {
                    resolution, fork_path, resolved, created_at, resolved_at
             FROM conflicts
             WHERE resolved = 0
-            ORDER BY created_at ASC
+            ORDER BY created_at ASC, id ASC
             "#,
         )
         .fetch_all(&self.pool)
@@ -92,6 +143,53 @@ impl MetaDb {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Mark every unresolved single-tenant (`tenant_id IS NULL`) conflict row
+    /// for `(vault_id, path)` as resolved.
+    pub async fn resolve_conflicts_for_path(
+        &self,
+        vault_id: &str,
+        path: &str,
+        resolution: &str,
+    ) -> Result<u64, MetaDbError> {
+        self.resolve_conflicts_for_path_scoped(None, vault_id, path, resolution)
+            .await
+    }
+
+    /// Tenant-scoped variant of [`MetaDb::resolve_conflicts_for_path`].
+    ///
+    /// Sets `resolved = 1`, `resolution`, and `resolved_at = now()` on all
+    /// open rows matching `(tenant_id, vault_id, path)` and returns the count
+    /// updated.
+    pub async fn resolve_conflicts_for_path_scoped(
+        &self,
+        tenant_id: Option<&str>,
+        vault_id: &str,
+        path: &str,
+        resolution: &str,
+    ) -> Result<u64, MetaDbError> {
+        let now = unix_now();
+        let result = sqlx::query(
+            r#"
+            UPDATE conflicts
+               SET resolved = 1,
+                   resolution = ?1,
+                   resolved_at = ?2
+             WHERE resolved = 0
+               AND tenant_id IS ?3
+               AND vault_id = ?4
+               AND path = ?5
+            "#,
+        )
+        .bind(resolution)
+        .bind(now)
+        .bind(tenant_id)
+        .bind(vault_id)
+        .bind(path)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Delete resolved conflicts whose `resolved_at` timestamp is older than
@@ -272,5 +370,147 @@ mod tests {
         // Cleanup with a large TTL (far in the future) — nothing matches.
         let deleted2 = db.cleanup_resolved_conflicts(i64::MAX).await.unwrap();
         assert_eq!(deleted2, 0, "large TTL should delete nothing");
+    }
+
+    #[tokio::test]
+    async fn create_conflict_deduplicates_open_row_for_same_share_and_path() {
+        let (db, _dir) = open_temp_db().await;
+
+        let mut first = sample_record("notes/todo.md");
+        first.fork_path = Some("notes/todo.fork1".into());
+        let id1 = db.create_conflict(&first).await.unwrap();
+
+        let mut second = sample_record("notes/todo.md");
+        second.fork_path = Some("notes/todo.fork2".into());
+        let id2 = db.create_conflict(&second).await.unwrap();
+
+        assert_eq!(
+            id1, id2,
+            "creating a conflict while one is already open for the same share and path must reuse the open row"
+        );
+        let open = db.list_unresolved_conflicts().await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].fork_path.as_deref(), Some("notes/todo.fork2"));
+
+        // Different share on the same path creates a separate open row.
+        let mut other_share = sample_record("notes/todo.md");
+        other_share.vault_id = "team".into();
+        let id_team = db.create_conflict(&other_share).await.unwrap();
+        assert_ne!(id_team, id1);
+        assert_eq!(db.list_unresolved_conflicts().await.unwrap().len(), 2);
+
+        // After resolving, a subsequent conflict on the same share and path inserts a new row.
+        db.resolve_conflict(id1, "keep-local").await.unwrap();
+        let id3 = db.create_conflict(&first).await.unwrap();
+        assert_ne!(id3, id1);
+        assert_eq!(db.list_unresolved_conflicts().await.unwrap().len(), 2);
+
+        // Tenant-scoped conflicts on the same (vault_id, path) stay isolated per tenant.
+        let id_acme = db
+            .create_conflict_scoped(Some("acme"), &first)
+            .await
+            .unwrap();
+        let id_beta = db
+            .create_conflict_scoped(Some("beta"), &first)
+            .await
+            .unwrap();
+        assert_ne!(id_acme, id_beta);
+        assert_eq!(
+            db.create_conflict_scoped(Some("acme"), &second)
+                .await
+                .unwrap(),
+            id_acme
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_conflicts_for_path_closes_all_open_rows_for_share_only() {
+        let (db, _dir) = open_temp_db().await;
+        for vault in ["default", "default", "team"] {
+            sqlx::query(
+                r#"
+                INSERT INTO conflicts (
+                    tenant_id, vault_id, path, conflict_type, fork_path, resolved, created_at
+                ) VALUES (NULL, ?1, 'notes/todo.md', 'Concurrent', 'notes/todo.fork', 0, 100)
+                "#,
+            )
+            .bind(vault)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+
+        let updated = db
+            .resolve_conflicts_for_path("default", "notes/todo.md", "keep-local")
+            .await
+            .unwrap();
+        assert_eq!(updated, 2);
+
+        let remaining = db.list_unresolved_conflicts().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].vault_id, "team");
+    }
+
+    #[tokio::test]
+    async fn resolve_conflicts_for_path_scoped_isolates_tenants() {
+        let (db, _dir) = open_temp_db().await;
+        for tenant in [None, None, Some("acme"), Some("acme"), Some("beta")] {
+            sqlx::query(
+                r#"
+                INSERT INTO conflicts (
+                    tenant_id, vault_id, path, conflict_type, fork_path, resolved, created_at
+                ) VALUES (?1, 'default', 'notes/todo.md', 'Concurrent', 'notes/todo.fork', 0, 100)
+                "#,
+            )
+            .bind(tenant)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+
+        // Unscoped resolve closes only tenant_id IS NULL rows.
+        let updated_null = db
+            .resolve_conflicts_for_path("default", "notes/todo.md", "keep-local")
+            .await
+            .unwrap();
+        assert_eq!(updated_null, 2);
+        assert_eq!(
+            db.list_unresolved_conflicts_for_tenant(Some("acme"))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            db.list_unresolved_conflicts_for_tenant(Some("beta"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Tenant-scoped resolve closes only that tenant's rows.
+        let updated_acme = db
+            .resolve_conflicts_for_path_scoped(
+                Some("acme"),
+                "default",
+                "notes/todo.md",
+                "keep-local",
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated_acme, 2);
+        assert!(db
+            .list_unresolved_conflicts_for_tenant(Some("acme"))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.list_unresolved_conflicts_for_tenant(Some("beta"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

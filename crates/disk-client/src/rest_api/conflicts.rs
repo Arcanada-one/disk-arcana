@@ -177,31 +177,19 @@ async fn resolve_conflict(
                     .unwrap_or(true)
         })
         .collect();
-    if vault_id.is_none() && matching.len() > 1 {
+    if vault_id.is_none() && spans_multiple_shares(&matching) {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": "conflict path is ambiguous across shares; use the share-qualified route"})),
         )
             .into_response();
     }
-    let row = matching.into_iter().next();
-    let row = match row {
-        Some(r) => r,
+    let row = match select_conflict_row(&matching) {
+        Some(r) => r.clone(),
         None => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": format!("no unresolved conflict at path '{raw_path}'")})),
-            )
-                .into_response();
-        }
-    };
-
-    let id = match row.id {
-        Some(id) => id,
-        None => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "conflict row has no id"})),
             )
                 .into_response();
         }
@@ -244,8 +232,11 @@ async fn resolve_conflict(
             .into_response();
     }
 
-    match db.resolve_conflict(id, &body.action).await {
-        Ok(()) => (
+    match db
+        .resolve_conflicts_for_path(&row.vault_id, &raw_path, &body.action)
+        .await
+    {
+        Ok(_) => (
             StatusCode::OK,
             Json(serde_json::json!({"resolved": true, "vault_id": row.vault_id, "path": raw_path, "action": body.action})),
         )
@@ -534,14 +525,14 @@ async fn conflict_diff(
                     .unwrap_or(true)
         })
         .collect();
-    if vault_id.is_none() && matching.len() > 1 {
+    if vault_id.is_none() && spans_multiple_shares(&matching) {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": "conflict path is ambiguous across shares; use the share-qualified route"})),
         )
             .into_response();
     }
-    let row = match matching.into_iter().next() {
+    let row = match select_conflict_row(&matching) {
         Some(r) => r,
         None => {
             return (
@@ -585,6 +576,25 @@ async fn conflict_diff(
     });
 
     (StatusCode::OK, Json(json)).into_response()
+}
+
+/// Returns `true` when `rows` contains open conflicts from more than one share.
+fn spans_multiple_shares(rows: &[disk_core::types::ConflictRecord]) -> bool {
+    let Some(first) = rows.first() else {
+        return false;
+    };
+    rows.iter().any(|c| c.vault_id != first.vault_id)
+}
+
+/// Select the representative open conflict row for a single share and path.
+///
+/// Prefers rows carrying a recorded `fork_path`, breaking ties deterministically
+/// by newest `created_at` and then highest `id`.
+fn select_conflict_row(
+    rows: &[disk_core::types::ConflictRecord],
+) -> Option<&disk_core::types::ConflictRecord> {
+    rows.iter()
+        .max_by_key(|c| (c.fork_path.is_some(), c.created_at, c.id.unwrap_or(0)))
 }
 
 /// Accepted resolution actions.
@@ -967,18 +977,20 @@ mod tests {
     #[tokio::test]
     async fn keep_remote_twice_does_not_overwrite_the_first_copy() {
         let (state, vault, _db) = resolve_fixture("todo.md", Some(b"local"), b"remote").await;
+        assert_eq!(
+            post_action(&state, "default/todo.md", "keep-remote").await,
+            StatusCode::OK
+        );
+
         let db = state.meta_db().unwrap();
         let mut second = sample_conflict_record("todo.md");
         second.fork_path = Some("remote-copy".into());
         db.create_conflict(&second).await.unwrap();
 
-        // Two open rows for one path: only the share-qualified route accepts it.
-        for _ in 0..2 {
-            assert_eq!(
-                post_action(&state, "default/todo.md", "keep-remote").await,
-                StatusCode::OK
-            );
-        }
+        assert_eq!(
+            post_action(&state, "default/todo.md", "keep-remote").await,
+            StatusCode::OK
+        );
 
         assert_eq!(
             copies_of(vault.path(), "todo"),
@@ -1052,5 +1064,153 @@ mod tests {
         );
         assert!(copies_of(vault.path(), "todo").is_empty());
         assert_eq!(unresolved(&state).await, 1);
+    }
+
+    async fn insert_raw_open_conflict(
+        db: &MetaDb,
+        vault_id: &str,
+        path: &str,
+        fork_path: Option<&str>,
+    ) {
+        sqlx::query(
+            r#"
+            INSERT INTO conflicts (
+                tenant_id, vault_id, path, conflict_type, fork_path, resolved, created_at
+            ) VALUES (NULL, ?1, ?2, 'Concurrent', ?3, 0, 100)
+            "#,
+        )
+        .bind(vault_id)
+        .bind(path)
+        .bind(fork_path)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unqualified_resolve_succeeds_for_duplicate_open_rows_in_same_share() {
+        let (state, _dir) = test_state_with_db().await;
+        let db = state.meta_db().unwrap();
+        insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1")).await;
+        insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork2")).await;
+        assert_eq!(unresolved(&state).await, 2);
+
+        let status = post_action(&state, "notes%2Ftodo.md", "keep-local").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "two open rows in the same share must resolve without 409"
+        );
+        assert_eq!(
+            unresolved(&state).await,
+            0,
+            "one resolve must close every open row for that share and path"
+        );
+    }
+
+    #[tokio::test]
+    async fn unqualified_diff_succeeds_for_duplicate_open_rows_in_same_share() {
+        let (state, dir) = test_state_with_db().await;
+        let db = state.meta_db().unwrap();
+        std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+        std::fs::write(dir.path().join("notes/todo.md"), b"local text").unwrap();
+        std::fs::write(dir.path().join("notes/todo.fork1"), b"remote 1").unwrap();
+        std::fs::write(dir.path().join("notes/todo.fork2"), b"remote 2").unwrap();
+        insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1")).await;
+        insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork2")).await;
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/conflicts/notes%2Ftodo.md/diff")
+            .body(Body::empty())
+            .unwrap();
+        let resp = super::super::router(state).oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "diff for duplicate open rows in one share must return 200, not 409"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["vault_id"], "default");
+        assert_eq!(json["local_content"], "local text");
+        assert_eq!(json["fork_path"], "notes/todo.fork2");
+        assert_eq!(json["fork_content"], "remote 2");
+    }
+
+    #[tokio::test]
+    async fn qualified_resolve_closes_all_open_rows_for_share_without_touching_other_shares() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let default_root = tempfile::tempdir().unwrap();
+        let team_root = tempfile::tempdir().unwrap();
+        let db = MetaDb::open(&db_dir.path().join("meta.db")).await.unwrap();
+        let (state, _, _) = DaemonState::new("test-node", "v0");
+        let roots = std::collections::HashMap::from([
+            ("default".to_string(), default_root.path().to_path_buf()),
+            ("team".to_string(), team_root.path().to_path_buf()),
+        ]);
+        let state = state.with_meta_db(db).with_vault_roots(roots);
+        let db = state.meta_db().unwrap();
+
+        insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork1")).await;
+        insert_raw_open_conflict(db, "default", "notes/todo.md", Some("notes/todo.fork2")).await;
+        insert_raw_open_conflict(db, "team", "notes/todo.md", Some("notes/todo.team")).await;
+
+        let status = post_action(&state, "default/notes%2Ftodo.md", "keep-local").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let remaining = db.list_unresolved_conflicts().await.unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "all open rows for 'default' must close while 'team' remains open"
+        );
+        assert_eq!(remaining[0].vault_id, "team");
+    }
+
+    #[tokio::test]
+    async fn unqualified_diff_and_resolve_return_409_when_rows_span_different_shares() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let default_root = tempfile::tempdir().unwrap();
+        let team_root = tempfile::tempdir().unwrap();
+        let db = MetaDb::open(&db_dir.path().join("meta.db")).await.unwrap();
+        let (state, _, _) = DaemonState::new("test-node", "v0");
+        let roots = std::collections::HashMap::from([
+            ("default".to_string(), default_root.path().to_path_buf()),
+            ("team".to_string(), team_root.path().to_path_buf()),
+        ]);
+        let state = state.with_meta_db(db).with_vault_roots(roots);
+        let db = state.meta_db().unwrap();
+
+        let mut c1 = sample_conflict_record("notes/todo.md");
+        c1.vault_id = "default".into();
+        let mut c2 = sample_conflict_record("notes/todo.md");
+        c2.vault_id = "team".into();
+        db.create_conflict(&c1).await.unwrap();
+        db.create_conflict(&c2).await.unwrap();
+
+        let resolve_status = post_action(&state, "notes%2Ftodo.md", "keep-local").await;
+        assert_eq!(resolve_status, StatusCode::CONFLICT);
+
+        let diff_req = Request::builder()
+            .method(Method::GET)
+            .uri("/conflicts/notes%2Ftodo.md/diff")
+            .body(Body::empty())
+            .unwrap();
+        let diff_resp = super::super::router(state).oneshot(diff_req).await.unwrap();
+        assert_eq!(diff_resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn repeated_create_conflict_for_same_share_resolves_unqualified_with_no_stale_rows() {
+        let (state, _dir) = test_state_with_db().await;
+        let db = state.meta_db().unwrap();
+        let rec = sample_conflict_record("notes/todo.md");
+        db.create_conflict(&rec).await.unwrap();
+        db.create_conflict(&rec).await.unwrap();
+
+        let status = post_action(&state, "notes%2Ftodo.md", "keep-local").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unresolved(&state).await, 0);
     }
 }
