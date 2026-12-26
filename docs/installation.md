@@ -12,7 +12,7 @@ The script resolves the latest [GitHub Release](https://github.com/Arcanada-one/
 tag and downloads the matching platform asset. Pin a version when reproducibility matters:
 
 ```bash
-DISK_VERSION=v0.1.1 curl -fsSL https://disk.arcanada.ai/install.sh | sh
+curl -fsSL https://disk.arcanada.ai/install.sh | DISK_VERSION=v0.1.1 sh
 ```
 
 **Note:** Direct public-IP hairpin to the origin host may fail (SYN drop on prod `:443`); use the
@@ -95,6 +95,27 @@ or build locally, then follow `docs/runbooks/DISK-RB-008-windows-vm-e2e.md`.
 1. Copy `disk.toml.example` → `/etc/disk-arcana/disk.toml` (Linux) or edit the seeded file.
 2. Enroll: see operator runbook DISK-RB-001 (token + `disk enroll`).
 3. Check status: `curl -sf http://127.0.0.1:9444/status | jq .`
+
+## CLI environment variables
+
+Several `disk` subcommands read environment variables as fallbacks when the corresponding
+command-line flag is omitted. In every case, an explicit CLI flag takes precedence over the
+environment variable.
+
+| Variable | Used by | Default and precedence |
+|----------|---------|------------------------|
+| `DISK_API_BASE` | `disk versions`, `disk snapshots`, `disk trash`, `disk sharing`, `disk selective-sync`, `disk agents`, `disk org` | `--api` wins over `DISK_API_BASE`; defaults to `http://127.0.0.1:9446` when unset. Trailing `/` characters are removed. |
+| `DISK_ACCESS_TOKEN` | `disk versions`, `disk snapshots`, `disk trash`, `disk sharing`, `disk selective-sync`, `disk agents`, `disk org`; optionally `disk daemon start` (stale-embedding reports) | No default. `--token` wins over `DISK_ACCESS_TOKEN`. Missing or empty values fail with an error in the HTTP subcommands (`disk daemon start` skips reporting when unset or empty). |
+| `DISK_ADMIN_TOKEN` | `disk admin pending-token` | No default. `--admin-token` wins over `DISK_ADMIN_TOKEN`. Failing to set either produces an error. |
+| `HOSTNAME` / `COMPUTERNAME` | `disk enroll`, `disk import-state` | `--node-id` wins (and bootstrap file `node_id_hint` in `disk enroll`), then `HOSTNAME`, then `COMPUTERNAME`, then `disk-node`. |
+
+Notes on unset versus empty values:
+
+- `DISK_ACCESS_TOKEN`: an empty value (`""`) in either `--token` or `DISK_ACCESS_TOKEN` is rejected
+  with the same error as an unset token.
+- `DISK_API_BASE`, `DISK_ADMIN_TOKEN`, and `HOSTNAME`: a set environment variable stops fallback
+  lookup even when its value is empty.
+- Keep bearer and admin tokens out of shell history and committed configuration files.
 
 ## Uninstall
 
